@@ -150,6 +150,7 @@ fn core_session_pane_and_pty_lifecycle_survives_the_daemon_boundary() {
 
 #[test]
 fn descriptor_exhaustion_does_not_destroy_existing_sessions() {
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
 
@@ -181,7 +182,9 @@ fn descriptor_exhaustion_does_not_destroy_existing_sessions() {
     assert!(idle.len() >= 100, "only {} connections opened", idle.len());
     use std::io::Read;
     let last = idle.last_mut().expect("last idle connection");
-    last.set_read_timeout(Some(Duration::from_secs(8))).expect("set timeout");
+    let mut ready = libc::pollfd { fd: last.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: ready is a live pollfd for the duration of the call.
+    assert_eq!(unsafe { libc::poll(&mut ready, 1, 8_000) }, 1, "connection should become readable or close");
     let mut byte = [0];
     assert_eq!(last.read(&mut byte).expect("connection should be closed"), 0);
     drop(idle);
