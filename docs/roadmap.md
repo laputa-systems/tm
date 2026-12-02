@@ -4,14 +4,237 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **State:** idle; no active campaign or slice is recorded.
+- **State:** TS campaign designed and ready for unattended execution. This change records the design only; implementation and new runtime verification have not started.
 - **Last accepted revision:** parity's final gate passed at `eb58f2d` on 2026-11-06; the current integration branch's full gate is not established. Full verification remains open in TMUX-80.
+- **Inspected baseline:** `5cb32e96ae0eb1181ca63fb21278a6f42947f0c4` on 2026-12-02. TS0 must establish current results; historic timings and stale dependency notes are not a green gate.
 - **Parked branches:** none recorded for an active roadmap item.
-- **Next slice:** none planned; select and plan work from Later.
+- **Next slice:** TS0 — establish the actual baseline and executable UX contract. Read [the approved design](terminal-stream-design.md), then follow Sequence. Preserve the existing TUI as the normal client.
 
 ## Sequence
 
-No slices are ready; plan an item from Later before execution.
+Execute TS0 → TS1 → TS2 → TS3 → TS4 → TS5 → TS6 → TS7. These are bounded
+implementation slices, not separate research campaigns. Complete and verify a
+slice before advancing. Do not skip to pane streaming while TUI equivalence,
+complete checkpoint state, or memory ownership is unresolved.
+
+| Slice | Deliverable | Depends on |
+| --- | --- | --- |
+| TS0 | Current baseline, corrected benchmark boundary, executable UX fixtures | none |
+| TS1 | Display-state/effect separation and shared production encoder | TS0 |
+| TS2 | Direct composed-cell deltas; measured improvement for the default TUI | TS1 |
+| TS3 | Semantic pane-terminal model and direct live history consumers | TS2 |
+| TS4 | Exact terminal checkpoint, continuation proof and replay retirement | TS3 |
+| TS5 | Bounded immutable snapshot cut and ordered pane journal | TS4 |
+| TS6 | Read-only pane protocol plus real headless replica consumer | TS5 |
+| TS7 | Adversarial lifecycle, performance and supported-platform qualification | TS6 |
+
+## TS — Preserve the TUI, separate terminal state from presentation
+
+**Owner decision:** adopt the full-PTY-stream boundary for emulator-aware
+observers while improving the existing tm interface. Keep daemon authority for
+PTYs, terminal queries, history/capture and current sizing. Ship direct TUI
+composition and a proven bounded stream lane; do not replace tm with a GUI,
+forward raw pane escapes into its outer terminal, or change its prefix/copy UX.
+The normative architecture, protocol, limits, test matrix and source research
+are in [Terminal state, rendering, and pane streams](terminal-stream-design.md).
+
+### Unattended execution contract
+
+- Continue through ready slices without asking for routine implementation
+  approval. The design authorizes the named refactors and narrow pinned Rust
+  engine patches. Make small independently reviewable commits to this repo;
+  preserve unrelated work and never force-push a shared branch.
+- Before each slice, inspect current source and Status; another agent may have
+  advanced the branch. Record the exact parent/candidate revision and commands
+  used for acceptance. Update Status with accepted work, evidence, blockers and
+  the next concrete action after every accepted slice. Do not create a second
+  handoff log or rewrite a plan to make unfinished gates appear complete.
+- Use the isolation prefix in [testing](testing.md#isolation), short private
+  socket paths and deterministic fixture markers. Never install or restart a
+  user's daemon, use ambient tmux sockets, or touch real sessions for validation.
+- Keep the last accepted default path working between commits. Product changes
+  require relevant regression gates; broad tests run at the named boundaries,
+  not after every documentation edit. Missing environments are explicit
+  blockers for their gate, not passes or permission to weaken tests.
+- Reproduce baseline failures before attributing them to TS. An unrelated
+  pre-existing failure may remain tied to its exact ticket/evidence while
+  focused work proceeds. A failing path changed by the slice blocks acceptance.
+  Final qualification cannot hide outstanding required failures.
+- No new configuration/GUI/transport/terminal engine project. No general server
+  rewrite, unconditional dependency upgrade, speculative extra protocol, or
+  unrelated TODO sweep. If a prerequisite cannot satisfy the approved design,
+  retain the last verified slices and record the precise blocker in Status.
+
+### TS0 — Establish the real baseline
+
+Read Cargo.lock, current tests and the design's implementation map. Run isolated
+`make test`, `make parity`, `make lint`, and `make perf` on the available supported
+host. Record failures and exact failing observations, host/toolchain, reference
+tmux provenance, and baseline performance. TMUX-80 tracks the unestablished full
+gate; do not infer green from the 2026-11-06 result. Preserve actual outputs in
+CI artifacts or the experiment's working directory and put concise findings and
+reproduction commands in Status/performance documentation.
+
+Reconcile TMUX-67's obsolete version claims and the undocumented 10,000-row copy
+benchmark. Recheck affected grid intentional differences against the pinned
+tmux 3.8 before changing their entries. Do not upgrade dependencies merely
+because the stale ticket says to. Map each design UX invariant to an existing
+test or add a focused missing observation, especially raw effect counts and
+same-pane progress under a slow consumer.
+
+Inventory every direct terminal mutation and raw-output consumer by symbol.
+Inventory the real attach path versus `RenderBenchmark`; establish the current
+performance measurements as provisional until TS1 removes its duplicate path.
+**Exit:** an honest baseline and concrete invariant/mutation inventory, not an
+unsupported "all tests pass". Reproduced in-scope regressions are the first fix.
+
+### TS1 — Separate display state from effects
+
+Extract `src/server/render.rs` and the minimum shared package/library boundary
+needed for production tests and benchmarks (TMUX-68; only the relevant part of
+TMUX-60). Keep the binary/CLI surface and dependency model unchanged. Benchmark
+fixtures stay behind an explicit development feature and are excluded from the
+normal release binary; the benchmark calls the exact production encoder.
+
+Introduce immutable `DisplaySnapshot`, typed persistent mode/cursor/chrome
+state, and ordered one-shot effects. Make rendering pure with respect to pane
+state and input focus. Preserve current policy and once-per-connection effect
+semantics through redraw, equal-cell frames, and write errors. Keep the old
+rendering representation temporarily to isolate this behavioral refactor.
+
+**Gate:** focused `attached_client_pty`, `tmux_notifications`,
+`tmux_terminal_modes`, `tmux_input`, `tmux_paste`, `tmux_copy_cells`,
+`tmux_targeting`, `protocol_version`, and `parity_contract` suites; lint; corrected
+production-path `make perf`. Update baseline measurements before speed claims.
+
+### TS2 — Compose once and diff cells directly
+
+Build `ComposedFrame` from the same immutable inputs, outside the global state
+lock, and diff it directly. Include all panes/chrome/overlays, attributes and
+link spans, cursor and mode transitions. Handle stale layout/size generations
+and partial writes according to the design. Do not use a second terminal parser
+to infer what tm just rendered. Add precise invalidation only after every
+state/effect source is accounted for; idle clients still wait rather than poll.
+
+Use the old implementation as a test-only equivalence oracle during migration,
+then remove the redundant production implementation. Apply the design's 2x
+target, 25% promotion threshold, regression limits and existing frame budgets.
+**Gate:** `make test`, `make parity`, `make lint`, corrected `make perf`, plus
+paired end-to-end typing/copy/noisy-pane tests. No existing parity exclusion is
+broadened. If the performance threshold is missed, profile before proceeding.
+
+### TS3 — Make retained terminal state authoritative
+
+Introduce `PaneTerminal`; preserve the selected semantics while moving live
+capture/history, hyperlink/tab handling, formats, metadata and rendering to
+incremental semantic state. Stop whole-buffer clones on PTY reads and
+whole-history scans on keystrokes (TMUX-71). Inventory frozen copy sources and
+linked clones now, but retain their old path until TS4 supplies a faithful
+clone/restore. Do not approximate private parser continuation state to delete
+`raw_output` early. Audit linked/grouped windows before consolidating backing
+state; one physical PTY read must not become multiple stream records.
+
+Make terminal mutations use the shared `feed`/`apply_control` boundary that TS5
+will sequence. Preserve current copy-mode ownership; observer-local view state
+is a later separate concern. No terminal-effect callbacks execute during
+capture, cloning or read-only inspection.
+
+**Gate:** focused `terminal_corpus`, `terminal_bounds`, `tmux_history`,
+`tmux_copy_cells`, `tmux_notifications`, `tmux_terminal_modes`, and feature-gated
+`tmux_unicode_history`/`tmux_histories`; lint and performance for live-path
+changes. Include hyperlinks/tabs and styled, wrapped, resized history beyond
+the old checkpoint budget. TS4 owns the final raw-buffer retirement gate.
+
+### TS4 — Prove complete checkpoints
+
+Implement `TerminalCheckpointV1` with checked encode/decode and exact
+backend/schema identity. Use narrow pinned vt100/vte patches where necessary,
+with licenses/provenance and their own tests. Capture the inner VTE parser as
+well as both screens and tm sidecars. Include historical row widths and the
+history growth bookkeeping needed by later resize; do not serialize only cells
+or trust `OutputState.pending` as proof of a safe parser boundary.
+
+Add `tests/terminal_checkpoint.rs` (or an equivalently focused suite) for every
+continuation case in the design, including the concrete `ESC (` / `B` failure,
+full history then grow-height resize, alternate-screen return, and malformed
+checkpoint rejection. Define the cut after daemon query/effect processing so
+restoration cannot duplicate already-consumed effects. Preserve exact cell
+data rather than reconstructing it by printing strings.
+
+Use the proven clone/restore path for the remaining frozen copy sources and
+linked clones. Remove the last production replay consumers and `raw_output`
+only after their capture/copy/history/alias tests pass. Keep row-sharing out of
+the codec change; TS5 introduces that separately.
+
+**Gate:** deterministic prefix/checkpoint/suffix equivalence, decoder bounds,
+upstream engine tests for modified code, focused history/terminal regressions,
+then full test/parity/lint and performance for raw-buffer retirement.
+Existing-pane streaming is forbidden until this gate passes.
+
+### TS5 — Own snapshots and ordered output without blocking ingest
+
+Implement the immutable checkpoint cut, memory admission/accounting, sequenced
+output/control records, bounded per-pane journal, and cancellation/cleanup.
+No full-history clone or serialization while holding the global topology lock.
+Use the prescribed narrow row-sharing/copy-on-write patch, retaining row
+metadata by value and auditing every mutator. Reserve potential retained
+backing before capture; live traversal of mutable state cannot masquerade as a
+snapshot. Enforce limits before allocation, including data still pinned by a
+blocked writer or retired snapshot. Measure zero-observer overhead.
+
+Cover resize/re-anchor, reset, clear-history, history-policy changes, death and
+respawn in the same sequencing boundary. A missing operation invalidates the
+subscriber explicitly. A journal is lazy and shared, never a second unbounded
+transcript. Add deterministic tests with tiny limits and barriers for precise
+race/cap coverage. Keep snapshot errors confined to the observation lane.
+
+**Gate:** exact state at a cut plus every subsequent event, output/control race
+tests, memory accounting, unchanged detached/TUI behavior, and same-pane plus
+unrelated-pane progress with a blocked consumer. Fix the TMUX-63 blocked pipe
+reader only if it prevents this shared ingest contract; retain pipe semantics
+and prove the affected producer progresses, not merely another command.
+
+### TS6 — Deliver a real stream consumer
+
+Add `ObservePaneV1` and typed stream messages to the existing local protocol;
+bump the preamble version and golden bytes together. Fresh checkpoint and
+retained-cursor resume obey the exact identity/fence rules. Refuse unknown
+backend versions, dead panes, stale cursors, oversized snapshots and admission
+failures clearly. A subscriber is an observer, not an attached TUI client.
+
+Provide a development example and shared test client that opens the real socket,
+decodes checkpoints/events, drives its own `PaneTerminal`, and exposes safe
+text/state summaries. It must exercise production code, never dump raw PTY data
+to the host, and suppress terminal-generated query/effect callbacks. Demonstrate
+two independent local viewports/selections while an ordinary TUI client works.
+
+**Gate:** new `tests/pane_stream.rs` and production-protocol goldens/malformed
+tests; two observers plus TUI; disconnect at every bootstrap phase; exact
+resume or explicit resync; one daemon reply per query; no historical effects;
+stale incarnation rejection; bounded nonreader teardown; `make test`,
+`make parity`, `make lint`, `make perf`. Document the actual observer interface
+and limits without advertising native GUI or remote support.
+
+### TS7 — Qualify and close the campaign
+
+Run the design's adversarial matrix and paired optimized benchmarks, including
+1/4/16 panes, 1/2/4 clients, 10,000 history rows, copy under output, attached and
+detached producers, bootstrap/resume, and nonreaders. Report total process work,
+memory, transport bytes and input/control latency, including streaming losses.
+Do not count an unmeasured replica or skipped history as a performance win.
+
+Run isolated `make test`, `make parity`, `make lint`, `make perf`, and
+`make qualify` on macOS arm64 and Linux x86_64/arm64, using CI/available hosts as
+appropriate. Record exact artifacts and results. Missing targets remain
+`Needs environment`; acceptance of verified earlier slices is not revoked,
+but the campaign cannot claim final platform qualification without evidence.
+
+Remove temporary dual rendering paths and experiment-only production code.
+Update architecture, testing, performance and any genuinely resolved TODOs;
+the parity matrix changes only with its own reference evidence. Status should
+say what shipped, measured results, supported stream/schema limits, any exact
+remaining blocker, and whether the campaign is complete. A native GUI and a
+network transport are explicitly not prerequisites for completion.
 
 ## Later
 
@@ -28,18 +251,18 @@ Details and priorities are in [TODO](../TODO.md).
 - Preserve last-pane and last-window history: TMUX-14, TMUX-36.
 - Match pipe input and time expansion: TMUX-19.
 - Match choose-mode filter truth: TMUX-21.
-- Split the server and centralize option defaults: TMUX-60, TMUX-61.
+- Split remaining server responsibilities and centralize option defaults: TMUX-60, TMUX-61 (TS1 extracts rendering only).
 - Improve daemon crash reporting and transient error handling: TMUX-62.
 - Prevent a stalled pipe helper from freezing a pane: TMUX-63.
 - Make pane spawning safe across fork and partial failure: TMUX-64.
 - Restrict protocol requests to valid command combinations: TMUX-65.
 - Use locked dependency builds: TMUX-66.
-- Upgrade vt100 and ptytest after the ptytest fixes are released: TMUX-67.
+- Reconcile dependency/grid-limit follow-ups after TS0 checks the actual lock: TMUX-67.
 - Explain the killed-pane targeting failure: TMUX-72.
 - Bound unterminated SGR mouse input: TMUX-73.
 - Prevent log and lock sidecars from following symlinks: TMUX-74.
 - Diagnose oversized control sequence and external-stop test flakes: TMUX-75, TMUX-76.
-- Remove benchmark duplication and shipped scaffolding: TMUX-68.
+- Remove benchmark duplication and shipped scaffolding: TMUX-68 (scheduled in TS1).
 - Resolve the unused detached field: TMUX-69.
 - Report the actual build version: TMUX-70.
-- Reduce raw output retention required by vt100 gaps: TMUX-71.
+- Reduce raw output retention required by vt100 gaps: TMUX-71 (scheduled in TS3).
