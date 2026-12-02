@@ -185,9 +185,13 @@ fn a_stalled_attach_client_does_not_block_other_sessions() {
     create_session(
         &tm,
         "S",
-        "printf 'READY\\n'; seq 1 100000; sleep 30",
+        "stty -echo; echo READY; read -r line; seq 1 100000; echo SAME_PANE_DONE; sleep 30",
     );
-    create_session(&tm, "OTHER", "sleep 30");
+    create_session(&tm, "OTHER", "stty -echo; echo READY; read -r line; echo OTHER_PANE_DONE; sleep 30");
+    let timeout = Duration::from_secs(5);
+    for target in ["S", "OTHER"] {
+        assert!(tm.capture_until(target, "READY", timeout).contains("READY"));
+    }
     let mut master = -1;
     let mut slave = -1;
     // SAFETY: openpty initializes both descriptors on success; the test owns
@@ -226,10 +230,16 @@ fn a_stalled_attach_client_does_not_block_other_sessions() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    tm.ok(&["send-keys", "-t", "S", "Enter"]);
+    tm.ok(&["send-keys", "-t", "OTHER", "Enter"]);
     assert_responsive(&tm, "stalled attach client");
     assert!(tm.ok(&["has-session", "-t", "OTHER"]).is_empty());
+    let same_pane = tm.capture_until("S", "SAME_PANE_DONE", timeout);
+    let other_pane = tm.capture_until("OTHER", "OTHER_PANE_DONE", timeout);
     let _ = child.kill();
     let _ = child.wait();
+    assert!(same_pane.contains("SAME_PANE_DONE"), "{same_pane:?}");
+    assert!(other_pane.contains("OTHER_PANE_DONE"), "{other_pane:?}");
 }
 
 #[test]

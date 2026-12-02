@@ -7,6 +7,7 @@ mod parity;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::process::Output;
+use std::time::{Duration, Instant};
 
 use parity::{Mux, Scratch};
 
@@ -60,6 +61,49 @@ fn daemon_that_closes_before_replying_is_reported_as_another_protocol() {
     server.join().expect("fake server");
     assert!(!output.status.success());
     assert_eq!(stderr(&output), different_protocol_message(&tm));
+}
+
+#[test]
+fn mutating_request_is_not_replayed_when_the_reply_is_lost() {
+    let scratch = Scratch::new("protocol-no-replay");
+    let tm = Mux::tm(&scratch, "tm");
+    let listener = UnixListener::bind(tm.socket()).expect("bind fake server");
+    listener.set_nonblocking(true).expect("nonblocking listener");
+    let output = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let timeout = Duration::from_secs(5);
+            let deadline = Instant::now() + timeout;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("accept mutating request: {error}"),
+                }
+            };
+            stream.set_read_timeout(Some(timeout)).expect("bound fake server reads");
+            let mut preamble = [0_u8; 4];
+            stream.read_exact(&mut preamble).expect("read preamble");
+            stream.write_all(&preamble).expect("acknowledge version");
+            let mut length = [0_u8; 4];
+            stream.read_exact(&mut length).expect("read frame length");
+            let length = u64::from(u32::from_le_bytes(length));
+            let received = std::io::copy(&mut stream.take(length), &mut std::io::sink())
+                .expect("read complete request");
+            assert!(length > 0);
+            assert_eq!(received, length);
+        });
+        tm.run(&["new-window", "-d", "-t", "S"])
+    });
+    assert!(!output.status.success());
+    assert_eq!(
+        listener.accept().expect_err("client retried a mutating request").kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]

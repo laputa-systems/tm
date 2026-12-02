@@ -134,3 +134,43 @@ fn tm_copy_emits_osc52_once_per_capable_client() {
         client.detach();
     }
 }
+
+#[test]
+fn copy_reaches_only_capable_clients_once_across_a_later_redraw() {
+    let scratch = Scratch::new("notify-copy");
+    let tm = Mux::tm(&scratch, "tm");
+    create_session(
+        &tm,
+        "stty -echo; printf 'alpha\\nbeta\\n'; read -r line; echo BARRIER; sleep 30",
+    );
+    let mut first = attach(&tm, "copy-first");
+    let mut second = attach(&tm, "copy-second");
+    let tm = tm.with_term("unrecognized-terminal");
+    let mut unsupported = attach(&tm, "copy-unsupported");
+    unsupported.wait_for_text("beta", TIMEOUT);
+    let unsupported_mark = unsupported.mark();
+    let clients = [&first, &second];
+    for client in clients {
+        client.wait_for_text("beta", TIMEOUT);
+    }
+    let marks = clients.map(RawClient::mark);
+    copy_first_line(&tm);
+    for (client, mark) in clients.into_iter().zip(marks) {
+        client.wait_for_stream(mark, "OSC 52 clipboard write", TIMEOUT, |stream| {
+            (!osc52_sequences(stream).is_empty()).then_some(())
+        });
+    }
+    tm.ok(&["send-keys", "-t", "S", "Enter"]);
+    for (client, mark) in clients.into_iter().zip(marks) {
+        client.wait_for_text("BARRIER", TIMEOUT);
+        assert_eq!(
+            osc52_sequences(&client.bytes_since(mark)),
+            [b"\x1b]52;;YWxwaGEK\x07".to_vec()],
+        );
+    }
+    unsupported.wait_for_text("BARRIER", TIMEOUT);
+    assert!(osc52_sequences(&unsupported.bytes_since(unsupported_mark)).is_empty());
+    first.detach();
+    second.detach();
+    unsupported.detach();
+}
