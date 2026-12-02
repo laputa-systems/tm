@@ -107,6 +107,22 @@ pipe helper (TMUX-63) already need work. Record their baseline evidence. TS must
 not worsen them; unrelated fixes do not become prerequisite scope by accident.
 Graceful restoration and all newly added error paths remain required.
 
+### Existing UX evidence
+
+| Invariant | Executable observations |
+| --- | --- |
+| CLI flags, outputs and exit codes; pane targeting and environment | `tmux_cli_flags`, `tmux_core_compat`, `tmux_targeting::commands_in_a_pane_resolve_omitted_targets_from_that_pane_like_the_reference`, `tmux_cwd` |
+| Compiled configuration, normal C-a and isolated C-b | `tmux_config_compat::compiled_defaults_ignore_tm_config_and_home_tmux_conf`, `tmux_input::literal_prefix_bindings_match_reference_bytes`, `tmux_bindings`; the reference profiles are under `tests/reference/` |
+| Session/window/pane lifecycle, detach and reattach | `tmux_lifecycle`, `tmux_lifecycle_rows`, `tmux_histories::{topology_histories_match_the_reference,attached_histories_match_the_reference}`, `tmux_apps::less_survives_resize_detach_and_reattach_without_idle_frames` |
+| Layout, zoom, sizing, status, prompts, overlays, labels and mouse coordinates | `tmux_layouts::zoom_and_unzoom_match_reference_geometry`, `tmux_status`, `tmux_bindings` (prompts and display-panes), `attached_client_pty::attached_client_captures_panes_colors_mouse_scroll_and_border_resize`, `terminal_corpus::attach_one_row_smaller_than_the_window_keeps_pane_content_like_the_reference` |
+| Unicode width and combining cells, cursor/attributes, wrapping, capture and history | `terminal_corpus::vt100_corpus_rendering_matches_the_reference`, `tmux_history`, `tmux_unicode_history`, `tmux_copy_cells::wide_combining_and_styled_cells_copy_the_logical_text` |
+| Copy search, selection, tabs and hyperlinks | `tmux_copy_mode_compat`, `tmux_copy_cells::hyperlink_cells_copy_text_and_preserve_the_link_in_capture`, `server::tests::{copy_mode_redraw_clears_long_tail_before_a_short_tabbed_row_headlessly,pane_mouse_bindings_report_osc8_hyperlinks_headlessly}` |
+| Capability-gated modes, exact input order, repeat timing and byte-cut framing | `tmux_modes`, `tmux_terminal_modes` (including exact sync brackets), `tmux_input` (split prefix/extended/mouse/focus and repeat), `tmux_paste`, `tmux_liveness::nonreading_pane_keeps_ordered_input_without_drops` |
+| One initial clear, idle silence, alternate screen, and graceful tty restoration | `attached_client_pty`, `tmux_apps`, `tmux_terminal_modes::attach_owns_modes_once_and_restores_them_on_detach`, `tmux_signals` |
+| Slow attach consumer, same and other pane progress, and control responsiveness | `tmux_liveness::a_stalled_attach_client_does_not_block_other_sessions`; the PTY is not drained, but this does not measure kernel socket saturation or subscriber memory |
+| Application OSC 52 external policy, user OSC 52, off/capability gating, audible/visual bell | `tmux_notifications` counts raw OSC 52/BEL; `tmux_terminal_modes::terminal_features_sync_and_clipboard_select_for_the_term_like_the_reference` exercises capability selection |
+| Private sockets and owners, bounded input/frames, version and cross-version stop, no mutating replay | `socket_permissions`, `tmux_lifecycle_rows::socket_is_private_and_only_tm_writes_a_diagnostic_log`, `terminal_bounds`, protocol unit tests, and `protocol_version` (including loss of the reply after receiving a mutating request) |
+
 ## Ownership and module boundaries
 
 Keep one canonical terminal model per pane in the daemon, including when zero
@@ -195,6 +211,26 @@ hit testing and rendering, tabs, history formats, linked clones, and metadata.
 Keep incremental title/path parsing at the PTY boundary; a whole-history scan
 per read is forbidden. History remains bounded by the selected contract and
 preserves trailing blanks, wrapping, styles, links and tab identity.
+
+#### Baseline mutation and retained-output inventory
+
+| Boundary | Direct operations before migration |
+| --- | --- |
+| Initialization and aliases | `Pane::{new,empty,linked_clone}` and `ServerState::new_pane` construct or replace parsers. The alias clone replays `Pane.raw_output` and copies the buffer without cloning transient `OutputState`. |
+| PTY output | `spawn_reader` calls `OutputState::process` for every alias of the PTY, takes bell and query effects, writes query replies, retains bytes and refreshes live copy. `replay_terminal_bytes` handles parser feeds and synthetic wrap/REP/alignment writes shared by ingest and `terminal::replay`. |
+| Geometry | `Window::reflow` reaches `resize_parser_to_rect` for normal and zoomed panes; it sets the grid size and may feed a synthetic re-anchor, then `OutputState::reset_transient` clears wrapper state. |
+| Reset and history changes | `execute_request_inner`'s `SendKeys -R` resets `OutputState` and sends RIS to the parser, without clearing the retained byte buffer. `ClearHistory` changes the floor, checkpoints and rebuilds the parser, and exits copy mode. `ServerState::respawn_pane` replaces parser and wrapper and clears raw/history/copy state. `set_global_option` changes the history limit for future parser creation and raw retention budget, not existing parser capacity. |
+| Retention | `retain_raw_output` appends bytes and invokes `checkpoint_raw_output` over budget; checkpointing reads the grid/history and wrapper state, substitutes synthetic bytes, and resets the history floor. |
+| Copy/viewport mutations | `CopyModeState::{new,mouse_position,mouse_down_position,execute,refresh_now,refresh_live}` can change the viewed offset through `sync_parser`; `execute` and `ServerState::execute_copy_action` reset it on exit. `copy_source_parser` resets the cached parser viewport on checkout. `CopyModeState::row_text`, `parser_history_len`, `history_rows`, `wrapped_rows` and `capture_row` temporarily change and restore scrollback while reading. |
+| Non-pane parsers | `attach_client` reparses composed display frames in its per-client encoder shadow. `RenderBenchmark::{new,enter_copy_mode_with_history,render_delta_frame}` seed synthetic pane state or mutate the benchmark shadow; these are not PTY events. |
+
+| Retained-output reader | Consumption before migration |
+| --- | --- |
+| `spawn_reader`, `terminal_path`, `terminal_title` | Scan the retained 4 KiB tail for title and cwd and clone the complete retained buffer for active live copy refresh. |
+| `ServerState::{enter_copy_mode,execute_copy_action}`, `Pane::enter_copy_mode`, `CopyModeState::{new,refresh_now,refresh_live}` | Freeze source bytes (or live screen fallback), clone the relevant buffer at entry/refresh, and reconstruct tab lines through `tab_lines` and `raw_terminal_lines` for copy's history/search/selection reads. |
+| `copy_source_parser`, `replayed_copy_source_parser`, `parser_for_pane` | Replay frozen or live bytes for rendering, copy commands, mouse/copy hit testing and scrollbars; the first helper caches by dimensions/history limit. |
+| `ServerState::{capture_pane,mouse_context_for_pane}`, `format_pane` | Capture uses the live parser plus `raw_hyperlink_row`; mouse/format paths select live or frozen bytes to run `mouse_hyperlink_at` and reconstruct hit-testing state. |
+| `pane_content_for_format`, `Pane::linked_clone`, `ClearHistory` dispatch | Replay for format searches, alias creation and preserved visible state after clearing history. |
 
 Checkpoint type: `TerminalCheckpointV1`, tagged with the exact backend/schema
 ID, pane incarnation, event sequence, byte offset, geometry epoch, dimensions,

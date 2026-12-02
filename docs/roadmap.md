@@ -4,11 +4,13 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **State:** TS campaign designed and ready for unattended execution. This change records the design only; implementation and new runtime verification have not started.
-- **Last accepted revision:** parity's final gate passed at `eb58f2d` on 2026-11-06; the current integration branch's full gate is not established. Full verification remains open in TMUX-80.
-- **Inspected baseline:** `5cb32e96ae0eb1181ca63fb21278a6f42947f0c4` on 2026-12-02. TS0 must establish current results; historic timings and stale dependency notes are not a green gate.
+- **State:** TS0 recorded the baseline and added focused raw-effect, stalled attach and no-replay observations. No product code or parity exclusions changed. See the [UX evidence and mutation inventory](terminal-stream-design.md#existing-ux-evidence) and [provisional performance baseline](performance.md#benchmark-boundary-before-ts1).
+- **Baseline:** `0985f54296e31aa43e9e8cff6d87eafe60a5fe10`, 2026-12-02, Ubuntu 22.04 x86_64 (kernel 6.8, 4 vCPUs), Rust nightly `5b7b37aef`. The isolated reference installer verified the pinned tmux 3.8 tarball and built with `--enable-utf8proc --disable-jemalloc` (libevent 2.1.12-stable, utf8proc 2.5.0 via pkg-config, ncurses 6.3). Use the [isolation prefix](testing.md#isolation) for each command below.
+- **Local gates:** `make parity` passed all 60 cases (35.86 s), including the existing resize/reflow, margin-wrap, history-trim and erased-cell exceptions (the latter also checked by `make test`). `make lint` passed (18.47 s cold, under 1 s warm); `make perf` passed the existing fixture budgets (0.25 s warm). TS1 still needs to measure the production encoder, including effects and sync.
+- **Open full gate (TMUX-80):** `make test` stopped after 112.79 s at `tmux_liveness::pane_programs_start_with_default_signal_dispositions`: `SigIgn` was `0000000080000000`, expected `0000000000000000`. An isolated `strace -f -e trace=execve,rt_sigaction` of the failing test shows its launcher child setting kernel signal 32 to `SIG_IGN` before the first `execve(tm)`; the daemon/pane path restores SIGPIPE but carries that ignored disposition into `sed`. A direct private-socket launch outside the Rust test harness gave the zero mask. Focused observations and the suites after the failing binary passed separately; no assertion was weakened. Supported-host CI and final platform qualification remain open.
+- **Reproduced known gaps:** at a 60×12 attach to an 80×24 two-window session, tm shrank both windows to 60×11; tmux 3.8 left the hidden window at 80×24 (TMUX-34). After client SIGKILL, only the reference restored termios and emitted alternate-screen exit (TMUX-33). A pane gated to write 3 MB after `pipe-pane 'exec sleep 30'` did not reach its tail marker after the pipe was removed; the marker appeared after SIGKILL of the test helper's exact PID (TMUX-63). Generated histories retain the other documented geometry exclusions.
 - **Parked branches:** none recorded for an active roadmap item.
-- **Next slice:** TS0 — establish the actual baseline and executable UX contract. Read [the approved design](terminal-stream-design.md), then follow Sequence. Preserve the existing TUI as the normal client.
+- **Next slice:** TS1 — extract the shared attach encoder and separate persistent display state from one-shot effects. Compare raw observations and benchmark the production encoder before TS2. Preserve the existing TUI as the normal client.
 
 ## Sequence
 

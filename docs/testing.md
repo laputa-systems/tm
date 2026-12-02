@@ -33,10 +33,10 @@ mirrors tm's compiled profile. Never point the tests at another tmux.
 
 Without the reference, the differential tests fail instead of skipping.
 
-The raw-PTY runner exists because the released ptytest rejects intermediate-byte
-escapes such as `ESC ( B`; the `/proc` scan retry in `tests/support/pty_reap.rs`
-handles a process exiting during a scan. Once both fixes are released, TMUX-67
-tracks upgrading ptytest and revisiting these helpers.
+The pinned laputa-ptytest 0.5.0 accepts intermediate-byte escapes such as
+`ESC ( B` with protocol validation disabled, and its Linux process-group
+scan tolerates disappearing entries. TMUX-67 tracks revisiting the remaining
+reap retry and differential-runner helpers, not a dependency upgrade.
 
 Automated terminal checks assert OSC 52 and BEL bytes; checking the actual
 clipboard and audible bell requires a person. For interactive qualification,
@@ -78,9 +78,8 @@ out. Each entry names its `GridLimit`, which names its row in the
 Attached observations use the raw-PTY runner in
 [`tests/support/raw_pty.rs`](../tests/support/raw_pty.rs): it opens a PTY,
 reads it on a thread, keeps screen state with `vt100`, and answers the DA1
-query without which tmux withholds focus reporting. `ptytest` cannot attach
-tmux, because it rejects any escape with an intermediate byte such as
-`ESC ( B`, which tmux emits on attach. Use `ptytest` for tm-only scenarios.
+query without which tmux withholds focus reporting. It also supports direct
+observations of termios and raw bytes. Use `ptytest` for tm-only scenarios.
 
 Suites beyond `tmux_parity`:
 

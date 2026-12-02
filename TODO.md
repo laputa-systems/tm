@@ -285,12 +285,12 @@ suites do not cover.
 - **Fix with:** none
 - **Effort:** S
 
-### TMUX-67 · P3 · vt100 and laputa-ptytest are behind their upstreams
+### TMUX-67 · P3 · Recheck terminal test helpers against the pinned ptytest
 
 - **Area:** Dependencies
-- **Where:** `Cargo.toml:13`, `Cargo.toml:16-17`, `Cargo.lock:34-37`, `Cargo.lock:180-183`, `tests/support/pty_reap.rs`, `tests/support/raw_pty.rs`, `tests/support/parity.rs`
-- **Problem:** `vt100` is locked at 0.16.2; 0.17 fixes grid sizing and scrollback and 0.18 changes the API. `INTENTIONAL_DIFFERENCES` pins 0.16's grid limits, so an upgrade may retire entries. `laputa-ptytest` is locked at 0.1.1; its main branch now accepts `ESC ( B` and tolerates processes exiting mid-scan, but those fixes are unreleased, so `pty_reap.rs` and the raw-PTY runner remain. `rustybench` is at 0.1.0 with 0.4.0 available.
-- **Recommendation:** Release ptytest with its fixes, then on a branch move tm to it and to vt100 0.18 together (ptytest also depends on vt100), and let the `INTENTIONAL_DIFFERENCES` failures show which grid limits are gone.
+- **Where:** `Cargo.lock`, `tests/support/{pty_reap,raw_pty,parity}.rs`
+- **Problem:** The lock already uses vt100 0.18.1, laputa-ptytest 0.5.0 and rustybench 0.6.0. The pinned ptytest accepts intermediate-byte escapes with protocol validation disabled and tolerates disappearing Linux procfs entries, but the older reap retry remains. The differential runner also answers DA1 and observes termios and raw effects; acceptance of `ESC ( B` alone does not replace those duties.
+- **Recommendation:** Check the reap wrapper's removal on Linux; keep the raw differential runner until its DA1, termios and raw-effect observations have equivalents. Change grid exceptions only when a differential test against pinned tmux 3.8 proves the old observation changed.
 - **Fix with:** none
 - **Effort:** M
 
@@ -473,4 +473,3 @@ suites do not cover.
 - **Recommendation:** Run suitable dependency and size analysis on a supported host and investigate actionable findings.
 - **Fix with:** none
 - **Effort:** M
-

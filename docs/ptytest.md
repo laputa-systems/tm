@@ -17,5 +17,5 @@ On failure, inspect `target/ptytest-failures/<scenario>-*/` for captured
 input/output, events, semantic screen state, and scenario metadata in
 `configuration.txt`.
 
-`ptytest` cannot attach tmux, so differential attached tests use the raw-PTY
-runner described in [testing](testing.md#differential-tests).
+Differential attached tests use the raw-PTY runner for its DA1 replies and
+direct terminal observations, as described in [testing](testing.md#differential-tests).
