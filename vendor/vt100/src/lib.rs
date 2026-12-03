@@ -71,6 +71,8 @@ pub use screen::{
 };
 
 /// Cells and metadata for a retained terminal row.
+#[derive(Debug)]
+#[non_exhaustive]
 pub struct RetainedRow<'a> {
     /// Cells in their stored columns, including wide continuations.
     pub cells: &'a [Cell],
