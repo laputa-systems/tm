@@ -11,6 +11,8 @@ import tempfile
 import threading
 import time
 
+from qualification_signals import stop_cleanly
+
 
 def proc(pid):
     stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
@@ -203,7 +205,8 @@ if __name__ == "__main__":
     scratch = Path(__file__).resolve().parents[1] / ".work/tmp"
     scratch.mkdir(parents=True, exist_ok=True)
     env.update(TERM="xterm-256color", TMPDIR=str(scratch), TMUX_TMPDIR=str(scratch))
-    for index in range(args.pairs):
-        for rows in (100, 100000):
-            for example in (None, args.observe_pane)[::(-1 if index % 2 else 1)]:
-                run(args.tm, example, env, rows, index)
+    with stop_cleanly():
+        for index in range(args.pairs):
+            for rows in (100, 100000):
+                for example in (None, args.observe_pane)[::(-1 if index % 2 else 1)]:
+                    run(args.tm, example, env, rows, index)
