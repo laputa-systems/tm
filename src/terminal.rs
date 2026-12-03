@@ -81,12 +81,7 @@ impl PaneTerminal {
             Event::Control(TerminalControl::Reset) => (cols, rows.checked_add(1)?, 0, fixed),
             Event::Output(bytes) => {
                 let input = pending.len().checked_add(bytes.len())?;
-                let escapes = pending.iter().chain(bytes).filter(|&&b| b == 0x1b).count();
-                let line_controls = pending.iter().chain(bytes).filter(|&&b| matches!(b, 0x0a..=0x0c | 0x84 | 0x85)).count();
-                let possible_full_grid_scrolls = escapes.checked_add(1)?;
-                let wrapped = input.checked_mul(2)?.div_ceil(cols.saturating_sub(1).max(1));
-                let scrolled = possible_full_grid_scrolls.checked_mul(rows.checked_add(2)?)?
-                    .checked_add(line_controls)?.checked_add(wrapped)?;
+                let scrolled = replica_output_scroll_bound(pending, bytes, rows, cols);
                 let history = scrolled.min(screen.primary_scrollback_capacity());
                 let growth = rows.checked_mul(2)?.checked_add(history)?.checked_add(2)?;
                 let scratch = fixed.checked_add(input.checked_mul(16)?)?
@@ -118,6 +113,74 @@ impl PaneTerminal {
             }
         }
     }
+}
+
+fn replica_output_scroll_bound(pending: &[u8], bytes: &[u8], rows: usize, cols: usize) -> usize {
+    let mut input = pending.iter().chain(bytes).copied();
+    let mut scrolls = 0usize;
+    let mut printable = 0usize;
+    let wrap_bound = |printable: usize| {
+        printable.saturating_mul(2).div_ceil(cols.saturating_sub(1).max(1))
+    };
+    while let Some(byte) = input.next() {
+        let breaks_run = match byte {
+            0x1b => {
+                let mut tail = input.clone();
+                let next = tail.next();
+                if next == Some(b'[') && let Some((command, count)) = replica_csi(&mut tail) {
+                    input = tail;
+                    match command {
+                        b'm' | b'@' | b'J' | b'K' | b'L' | b'M' | b'P' | b'T' | b'X' | b's' | b't' => continue,
+                        b'A'..=b'H' | b'd' | b'f' | b'r' | b'`' | b'u' => {}
+                        b'b' => scrolls += 2,
+                        b'S' => scrolls += count.max(1).min(rows),
+                        _ => scrolls += rows + 2,
+                    }
+                } else if matches!(next, Some(b'D' | b'E' | b'M' | b'8' | b'c')) {
+                    scrolls += usize::from(matches!(next, Some(b'D' | b'E' | b'M')));
+                    input = tail;
+                } else if matches!(next, Some(b'7' | b'=' | b'>' | b'g')) {
+                    input = tail;
+                    continue;
+                } else {
+                    scrolls += rows + 2;
+                }
+                true
+            }
+            0x0a..=0x0c | 0x84..=0x85 => {
+                scrolls += 1;
+                true
+            }
+            b'\x08' | b'\t' | b'\r' => true,
+            b' '..=b'~' | 0x80..=0xff => {
+                printable += 1;
+                false
+            }
+            _ => false,
+        };
+        if breaks_run {
+            scrolls += wrap_bound(printable);
+            printable = 0;
+        }
+    }
+    scrolls + wrap_bound(printable)
+}
+
+fn replica_csi(input: &mut impl Iterator<Item = u8>) -> Option<(u8, usize)> {
+    let mut count = 0usize;
+    let mut first = true;
+    for byte in input {
+        match byte {
+            b'0'..=b'9' if first => {
+                count = count.saturating_mul(10).saturating_add(usize::from(byte - b'0'));
+            }
+            b'0'..=b'9' => {}
+            b';' | b':' => first = false,
+            0x40..=0x7e => return Some((byte, count)),
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// State needed to replay PTY output while preserving terminal sequences that
@@ -920,6 +983,21 @@ impl Drop for RawTerminal {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sgr_heavy_replica_redraw_fits_budget() {
+        use super::{PaneTerminal, Size};
+        use crate::pane_stream::Event;
+
+        let mut terminal = PaneTerminal::new(Size::new(120, 40), 10_000);
+        terminal.feed_replica(b"history row with content\r\n".repeat(10_040).as_slice());
+        let mut redraw = b"\x1b[H".to_vec();
+        redraw.extend_from_slice(&b"\x1b[31mX\x1b[0m".repeat(1_600));
+        let peak = terminal.replica_mutation_peak(&Event::Output(redraw.clone().into()), 32 * 1024 * 1024);
+        assert!(peak.is_some(), "a color-only escape cannot grow the scrollback");
+        terminal.feed_replica(&redraw);
+        assert!(terminal.parser.screen().contents().starts_with("XXXX"));
+    }
+
     #[test]
     fn replica_resize_charges_peak_before_mutation() {
         use super::{PaneTerminal, Size, TerminalControl};
