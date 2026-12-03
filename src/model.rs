@@ -611,46 +611,44 @@ pub(crate) struct Pane {
 pub(crate) struct CopySource {
     checkpoint: TerminalCheckpointV1,
     pub parser: Parser,
+    history_floor: usize,
+    origin: (usize, usize),
 }
 
 impl CopySource {
     pub(crate) fn new(terminal: &PaneTerminal, size: Size) -> Self {
         let checkpoint = TerminalCheckpointV1::after_effects(terminal);
-        let parser = Self::restore_at(&checkpoint, size);
-        Self { checkpoint, parser }
+        let (parser, history_floor, origin) = Self::restore_at(&checkpoint, size);
+        Self { checkpoint, parser, history_floor, origin }
     }
 
-    fn restore_at(checkpoint: &TerminalCheckpointV1, size: Size) -> Parser {
+    fn restore_at(checkpoint: &TerminalCheckpointV1, size: Size) -> (Parser, usize, (usize, usize)) {
         let mut terminal = checkpoint.restore();
         let screen = terminal.parser.screen_mut();
         screen.set_scrollback(0);
-        if size.cols() < screen.size().1.get() {
-            screen.reflow_copy_view(
+        let (rows, cols) = screen.size();
+        let mut floor = checkpoint.history_floor();
+        let mut origin = (0, 0);
+        if (size.rows(), size.cols()) != (rows.get(), cols.get()) {
+            origin = screen.reflow_copy_view(
                 NonZeroU16::new(size.rows()).unwrap(),
                 NonZeroU16::new(size.cols()).unwrap(),
-                checkpoint.history_floor(),
+                floor,
             );
-        } else {
-            terminal.apply_control(TerminalControl::Resize(size));
+            floor = 0;
         }
-        terminal.parser
+        (terminal.parser, floor, origin)
     }
 
-    fn history_floor(&self) -> usize {
-        if self.parser.screen().size().1 < self.checkpoint.terminal_width() {
-            0
-        } else {
-            self.checkpoint.history_floor()
-        }
-    }
-
-    fn resize(&mut self, size: Size) -> bool {
+    fn resize(&mut self, size: Size, mode: &mut CopyModeState) {
         let (rows, cols) = self.parser.screen().size();
         if (rows.get(), cols.get()) != (size.rows(), size.cols()) {
-            self.parser = Self::restore_at(&self.checkpoint, size);
-            return true;
+            let (mut parser, floor, origin) = Self::restore_at(&self.checkpoint, size);
+            mode.resize_source(&self.parser, self.origin, &mut parser, floor, origin);
+            self.parser = parser;
+            self.history_floor = floor;
+            self.origin = origin;
         }
-        false
     }
 }
 
@@ -710,7 +708,7 @@ impl Pane {
     ) {
         let mut options = options;
         if let Some(source) = &source {
-            options.history_floor = source.history_floor();
+            options.history_floor = source.history_floor;
         }
         let parser = source
             .as_mut()
@@ -835,6 +833,40 @@ fn frozen_copy_source_preserves_spacing_of_a_tab_split_by_wrap() {
 }
 
 #[cfg(test)]
+#[test]
+fn frozen_copy_resize_keeps_selection_on_the_same_text() {
+    use crate::copy_mode::{CopyAction, CopyPosition};
+
+    let size = Size::new(18, 3);
+    let mut source = PaneTerminal::new(size, 16);
+    source.feed(b"abcdefghij\r\nmatch\r\nother");
+    let mut pane = Pane::empty(1, 0, size).unwrap();
+    pane.enter_copy_mode(
+        CopyModeOptions {
+            keys: CopyModeKeys::Emacs,
+            exit_on_scroll: false,
+            hide_position: false,
+            wrap_search: true,
+            word_separators: "",
+            history_floor: 0,
+        },
+        &[],
+        Some(CopySource::new(&source, size)),
+    );
+    let copy = pane.copy_source.as_mut().unwrap();
+    let mode = pane.copy_mode.as_mut().unwrap();
+    mode.anchor = Some(CopyPosition { row: 1, col: 0 });
+    mode.cursor = CopyPosition { row: 1, col: 5 };
+    let read_selection = |mode: &mut CopyModeState, copy: &mut CopySource| {
+        mode.execute(&mut copy.parser, CopyAction::CopySelectionNoClear, 1).copied
+    };
+    assert_eq!(read_selection(mode, copy).as_deref(), Some("match"));
+    copy.resize(Size::new(5, 3), mode);
+    assert_eq!(read_selection(mode, copy).as_deref(), Some("match"));
+    copy.resize(size, mode);
+    assert_eq!(read_selection(mode, copy).as_deref(), Some("match"));
+}
+
 pub(crate) struct Window {
     pub id: u64,
     pub index: u32,
@@ -928,11 +960,9 @@ impl Window {
                 );
                 pane.terminal.apply_control(TerminalControl::Resize(size));
                 if let Some(source) = &mut pane.copy_source
-                    && source.resize(size)
                     && let Some(mode) = &mut pane.copy_mode
                 {
-                    let history_floor = source.history_floor();
-                    mode.resize_source(&mut source.parser, history_floor);
+                    source.resize(size, mode);
                 }
             }
         }

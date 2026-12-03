@@ -289,10 +289,14 @@ impl Grid {
         }
     }
 
-    pub(crate) fn reflow_copy_view(&self, size: Size, history_limit: usize, floor: usize) -> Self {
+    pub(crate) fn reflow_copy_view(
+        &self, size: Size, history_limit: usize, floor: usize,
+    ) -> (Self, (usize, usize)) {
         use crate::row::Row;
 
-        let mut projected = alloc::collections::VecDeque::new();
+        let mut projected: alloc::collections::VecDeque<(Row, u16)> =
+            alloc::collections::VecDeque::new();
+        let mut origin = (0usize, 0usize);
         let height = usize::from(size.rows());
         let width = size.cols();
         let capacity = history_limit.saturating_add(height);
@@ -302,10 +306,17 @@ impl Grid {
         let mut cursor = None;
         let mut push = |row: &mut Row, col: &mut u16, wrapped: bool, emitted: &mut usize| {
             row.wrap(wrapped);
-            if projected.len() == capacity {
-                projected.pop_front();
+            if projected.len() == capacity
+                && let Some((dropped, used)) = projected.pop_front()
+            {
+                if dropped.wrapped() {
+                    origin.1 += usize::from(used);
+                } else {
+                    origin.0 += 1;
+                    origin.1 = 0;
+                }
             }
-            projected.push_back(core::mem::replace(row, Row::new(width)));
+            projected.push_back((core::mem::replace(row, Row::new(width)), *col));
             *col = 0;
             *emitted += 1;
         };
@@ -377,7 +388,7 @@ impl Grid {
         let history_rows = projected.len() - visible;
         let live = projected.split_off(history_rows);
         let mut grid = Self::new(size, Scrollback::Enabled { capacity: history_limit });
-        grid.rows.extend(live);
+        grid.rows.extend(live.into_iter().map(|(row, _)| row));
         grid.rows.resize_with(height, || Row::new(width));
         if let Some((row, col)) = cursor {
             grid.pos = Pos {
@@ -389,11 +400,13 @@ impl Grid {
                 .min(height - 1) as u16;
         }
         if let Some(history) = &mut grid.scrollback {
-            projected.iter_mut().for_each(Row::trim);
-            history.rows = projected;
+            history.rows = projected.into_iter().map(|(mut row, _)| {
+                row.trim();
+                row
+            }).collect();
             history.unbounded_len = emitted - visible;
         }
-        grid
+        (grid, origin)
     }
 
     pub fn drawing_rows_mut(
