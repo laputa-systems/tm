@@ -1,0 +1,116 @@
+diff --git a/src/server.rs b/src/server.rs
+index 76a3a8a..3b0f3b3 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -54,6 +54,28 @@ use render::{AttachEncoder, DisplayModes, DisplaySnapshot, Effect, Effects, Pend
+ use render::{DisplayFrame, render_screen_delta};
+
+ type SharedState = Arc<Mutex<ServerState>>;
++
++struct TopologySample(&'static str, Instant);
++
++impl TopologySample {
++    fn new(site: &'static str) -> Self {
++        Self(site, Instant::now())
++    }
++
++    fn finish(self) -> (&'static str, u128) {
++        (self.0, self.1.elapsed().as_nanos())
++    }
++
++    fn record((site, ns): (&'static str, u128)) {
++        use std::io::Write;
++        static SINK: std::sync::OnceLock<Mutex<std::fs::File>> = std::sync::OnceLock::new();
++        let file = SINK.get_or_init(|| {
++            let path = std::env::var_os("TM_QUALIFY_TOPOLOGY").expect("topology output path");
++            Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap())
++        });
++        writeln!(file.lock().unwrap(), "{site},{ns}").unwrap();
++    }
++}
+ type CommandResult = Result<String, String>;
+ type FormatLoopItem = (String, usize, usize, u64, Vec<(&'static str, String)>);
+
+@@ -715,9 +737,13 @@ fn handle_connection(
+     };
+     let result = match shared.lock() {
+         Ok(mut state) => {
++            let sample = TopologySample::new("request");
+             let context = state.caller_context(caller_pane);
+             let result = execute_request(&mut state, &shared, request, context);
+             state.mark_render_dirty();
++            let sample = sample.finish();
++            drop(state);
++            TopologySample::record(sample);
+             result
+         }
+         Err(_) => Err("server state lock is poisoned".to_owned()),
+@@ -1004,11 +1030,12 @@ fn attach_client(
+                 }
+                 let redraw = client.redraw_requested;
+                 let generation = state.display_generation;
+-                let Some((frame, effect_id)) = state.record_attach_frame(session_id, client_id)
+-                else {
+-                    break None;
+-                };
+-                break Some((frame, effect_id, render_size, revision, generation, redraw));
++                let sample = TopologySample::new("attach-snapshot");
++                let frame = state.record_attach_frame(session_id, client_id);
++                let sample = sample.finish();
++                drop(state);
++                TopologySample::record(sample);
++                break frame.map(|(frame, effect_id)| (frame, effect_id, render_size, revision, generation, redraw));
+             },
+             Err(_) => None,
+         };
+@@ -12077,6 +12104,7 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
+                     Ok(length) => {
+                         let mut closed_pipe = None;
+                         if let Ok(mut state) = shared.lock() {
++                            let sample = TopologySample::new("pty-ingest");
+                             let mut updated = false;
+                             let mut focus_changed = false;
+                             let mut audible_bell = false;
+@@ -12176,6 +12204,9 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
+                                     closed_pipe = state.pane_pipes.remove(&pane_id);
+                                 }
+                             }
++                            let sample = sample.finish();
++                            drop(state);
++                            TopologySample::record(sample);
+                             if !updated {
+                                 break false;
+                             }
+diff --git a/src/server/observe.rs b/src/server/observe.rs
+index adb9fc1..31b9569 100644
+--- a/src/server/observe.rs
++++ b/src/server/observe.rs
+@@ -1,4 +1,4 @@
+-use super::{SharedState, ShutdownGate};
++use super::{SharedState, ShutdownGate, TopologySample};
+ use crate::pane_stream::{Admission, Event, Refusal, Termination};
+ use crate::protocol::observation::{self, Cursor, Message, Observe};
+ use crate::terminal::PaneTerminal;
+@@ -38,7 +38,8 @@ fn deliver(stream: &mut UnixStream, shared: &SharedState, gate: &ShutdownGate, r
+             *INSTANCE.get_or_init(|| candidate)
+         };
+         let state = shared.lock().map_err(|_| Refusal::Ended)?;
+-        if let Some(cursor) = request.resume {
++        let sample = TopologySample::new(if request.resume.is_some() { "observe-resume" } else { "observe-fresh" });
++        let result = (|| if let Some(cursor) = request.resume {
+             if cursor.daemon != daemon || cursor.backend != request.backend {
+                 return Err(Refusal::ResyncRequired);
+             }
+@@ -65,7 +66,11 @@ fn deliver(stream: &mut UnixStream, shared: &SharedState, gate: &ShutdownGate, r
+             let (subscription, snapshot) = state.observe_snapshot(request.pane)?;
+             let cursor = Cursor { daemon, backend: request.backend, cut: snapshot.cut() };
+             Ok((subscription, Some(snapshot), cursor))
+-        }
++        })();
++        let sample = sample.finish();
++        drop(state);
++        TopologySample::record(sample);
++        result
+     })();
+     let (mut subscription, snapshot, cursor) = match admitted {
+         Ok(state) => state,

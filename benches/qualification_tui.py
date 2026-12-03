@@ -1,4 +1,4 @@
-"""Linux paired PTY qualification: BASE CANDIDATE PAIRS [extended|memory|memory16|copy-output]."""
+"""Linux paired PTY qualification: BASE CANDIDATE PAIRS [extended|memory|memory16|copy-output|noisy]."""
 
 import errno
 import fcntl
@@ -42,6 +42,7 @@ def run(binary, workload, run_id, pane_count=None, client_count=1):
 
         child = None
         master = slave = None
+        producer = None
         followers = []
         stop_samples = threading.Event()
         sampler = None
@@ -49,34 +50,29 @@ def run(binary, workload, run_id, pane_count=None, client_count=1):
         sampling_errors = []
         try:
             start_output = Path(scratch) / "go"
-            finished_output = Path(scratch) / "done"
             if workload == "copy-output":
                 os.mkfifo(start_output)
+                producer = os.open(start_output, os.O_RDWR | os.O_NONBLOCK)
             programs = {
                 "typing": r"""stty -echo; echo READY; while IFS= read -r line; do printf '\033[H\033[2KVISIBLE_%s\n' "$line"; done""",
                 "copy": r"""stty -echo; echo READY; read -r line; seq -f 'ROW%05.0f' 10000; echo HISTORY_END; sleep 60""",
-                "copy-output": ("stty -echo; echo READY; read -r line; "
-                                "seq -f 'ROW%05.0f' 10000; echo HISTORY_END; "
-                                f"read -r line < {shlex.quote(str(start_output))}; "
-                                "seq -f 'NOISY%06.0f' 100000; echo NOISE_END; "
-                                f"touch {shlex.quote(str(finished_output))}; sleep 60"),
                 "noisy": r"""stty -echo; echo READY; read -r line; seq -f 'NOISY%06.0f' 100000; echo NOISE_END; sleep 60""",
                 "redraw": r"""stty -echo; echo READY; while IFS= read -r line; do printf '\033[2J'; for r in $(seq 1 38); do printf '\033[%s;1H%070d' "$r" "$r"; done; printf '\033[1;1HREDRAW_%s' "$line"; done""",
                 "reconnect": r"""stty -echo; echo READY; while IFS= read -r line; do printf '\033[H\033[2KVISIBLE_%s\n' "$line"; done""",
             }
-            primary = "printf 'READY\\n'; exec sleep 60" if workload == "copy-output" else programs[workload]
+            primary = programs["copy" if workload == "copy-output" else workload]
             command("new-session", "-d", "-s", "S", "-x", "120", "-y", "40", "--", "sh", "-c", primary)
             command("set-option", "-g", "history-limit", "10000")
             if workload == "copy-output":
                 command("new-session", "-d", "-s", "SOURCE", "-x", "120", "-y", "39", "--", "sh", "-c",
-                        programs[workload])
+                        f"read -r line < {shlex.quote(str(start_output))}; "
+                        "seq -f 'NOISY%06.0f' 100000; echo NOISE_END; exec sleep 60")
 
             def capture_marker(target, marker):
                 until = time.monotonic() + 8
                 while marker not in command("capture-pane", "-pt", target):
                     if time.monotonic() >= until:
                         raise RuntimeError(f"{target} did not capture {marker!r}")
-                    time.sleep(0.005)
 
             if pane_count is None:
                 pane_count = 1 if workload in ("copy", "copy-output", "redraw", "reconnect") else 4
@@ -130,6 +126,7 @@ def run(binary, workload, run_id, pane_count=None, client_count=1):
                                 pending[fd] = data[-len(marker):]
                     return
                 pending = b""
+                recent = b""
                 until = time.monotonic() + 8
                 while time.monotonic() < until:
                     readable, _, _ = select.select([master, *[fd for _, fd in followers]], [], [], until - time.monotonic())
@@ -147,11 +144,12 @@ def run(binary, workload, run_id, pane_count=None, client_count=1):
                             raise
                         raise RuntimeError(f"attach client exited before {marker!r}") from error
                     wire += len(part)
+                    recent = (recent + part)[-512:]
                     pending += part
                     if marker in pending:
                         return
                     pending = pending[-len(marker):]
-                raise RuntimeError(f"wait for {marker!r} timed out")
+                raise RuntimeError(f"wait for {marker!r} timed out; last PTY bytes: {recent!r}")
 
             wait_for(b"READY")
             for _ in range(1, client_count):
@@ -200,40 +198,25 @@ def run(binary, workload, run_id, pane_count=None, client_count=1):
                     wait_for((b"VISIBLE_" if workload == "typing" else b"REDRAW_") + token)
                     timings.append((time.perf_counter_ns() - started) / 1e6)
             elif workload in ("copy", "copy-output"):
+                os.write(master, b"go\r")
+                wait_for(b"HISTORY_END")
                 if workload == "copy-output":
-                    capture_marker("SOURCE", "READY")
-                    command("send-keys", "-t", "SOURCE", "go", "Enter")
-                    capture_marker("SOURCE", "HISTORY_END")
-                else:
-                    os.write(master, b"go\r")
-                    wait_for(b"HISTORY_END")
+                    history = command("capture-pane", "-pS", "-", "-t", "S").splitlines()
+                    rows = [row for row in history if row.startswith("ROW")]
+                    if rows != [f"ROW{i:05}" for i in range(1, 10001)]:
+                        raise RuntimeError(f"source retained {len(rows)} fixture rows, starting with {rows[:2]!r}")
                 started = time.perf_counter_ns()
-                if workload == "copy-output":
-                    command("copy-mode", "-s", "SOURCE", "-t", "S")
-                else:
-                    os.write(master, b"\x01[")
+                os.write(master, b"\x01[")
                 wait_for(b"[0/")
                 if workload == "copy-output":
-                    until = time.monotonic() + 8
-                    while True:
-                        try:
-                            fd = os.open(start_output, os.O_WRONLY | os.O_NONBLOCK)
-                            break
-                        except OSError as error:
-                            if error.errno != errno.ENXIO or time.monotonic() >= until:
-                                raise
-                            time.sleep(0.005)
-                    with os.fdopen(fd, "w") as producer:
-                        producer.write("go\n")
+                    os.write(producer, b"go\n")
+                    capture_marker("SOURCE", "NOISY")
                 command("send-keys", "-X", "-t", "S", "history-top")
                 wait_for(b"ROW00001")
                 timings.append((time.perf_counter_ns() - started) / 1e6)
                 if workload == "copy-output":
-                    until = time.monotonic() + 8
-                    while not finished_output.exists():
-                        if time.monotonic() >= until:
-                            raise RuntimeError("output did not progress while copy mode was frozen")
-                        time.sleep(0.005)
+                    if "NOISE_END" in command("capture-pane", "-pt", "SOURCE"):
+                        raise RuntimeError("copy reached the marker after the producer finished")
                     capture_marker("SOURCE", "NOISE_END")
             elif workload == "noisy":
                 started = time.perf_counter_ns()
@@ -301,7 +284,7 @@ def run(binary, workload, run_id, pane_count=None, client_count=1):
                 if child.poll() is None:
                     child.terminate()
                 child.wait(timeout=5)
-            for fd in (master, slave):
+            for fd in (master, slave, producer):
                 if fd is not None:
                     os.close(fd)
             for follower, fd in followers:
@@ -330,6 +313,8 @@ with stop_cleanly():
                     run(binary, workload, run_id)
             elif sys.argv[4:] == ["copy-output"]:
                 run(binary, "copy-output", run_id)
+            elif sys.argv[4:] == ["noisy"]:
+                run(binary, "noisy", run_id)
             else:
                 for workload in ("typing", "copy", "noisy"):
                     run(binary, workload, run_id)

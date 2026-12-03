@@ -88,6 +88,15 @@ isolated make qualify TARGET=aarch64-unknown-linux-musl
 isolated make qualify TARGET=aarch64-apple-darwin
 ```
 
+The dist suite uses `TM_BIN`, including the trailing-percent format
+regression. To repeat just the display tests against an existing x86_64 dist
+binary:
+
+```sh
+isolated env TM_BIN="$PWD/target/x86_64-unknown-linux-musl/dist/tm" \
+  cargo test --test tmux_cli_flags display::
+```
+
 The CI matrix exercises test/parity on Linux arm64 and macOS arm64 and lint on Linux
 arm64. Those jobs are not evidence for the perf or dist gates.
 
