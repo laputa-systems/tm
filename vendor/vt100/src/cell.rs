@@ -114,6 +114,12 @@ impl Cell {
         self.len() > 0
     }
 
+    /// Returns whether this cell is blank, unstyled, and not a wide continuation.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self == &Self::DEFAULT
+    }
+
     /// Returns whether the text data in the cell represents a wide character.
     #[must_use]
     pub fn is_wide(&self) -> bool {
