@@ -1,10 +1,15 @@
 use std::collections::VecDeque;
 use std::io;
-use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use crate::model::Size;
 use crate::terminal;
+
+mod surface;
+#[cfg(test)]
+mod oracle;
+pub(super) use surface::SurfaceInput;
+use surface::ComposedFrame;
 
 use super::{
     AttachedClient, AttachedPrompt, CellStyle, HashMap, Session, Window,
@@ -31,27 +36,32 @@ pub(super) struct DisplayModes {
     pub(super) capabilities: terminal::Capabilities,
 }
 
-#[derive(PartialEq, Eq)]
-struct DisplayChrome {
-    forced_sync_revision: u64,
-    status: Vec<u8>,
-    layout: Vec<u8>,
-    overlays: Vec<u8>,
-}
-
+#[cfg(test)]
 pub(super) struct DisplayFrame {
     pub(super) bytes: Vec<u8>,
-    chrome: DisplayChrome,
-    pub(super) modes: Option<terminal::TerminalModes>,
-    must_deliver: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum DisplayCursor {
     Hidden,
     Visible { row: u16, col: u16 },
 }
 
 impl DisplayCursor {
+    fn visible(self) -> bool {
+        matches!(self, Self::Visible { .. })
+    }
+
+    fn clamp(self, size: Size) -> Self {
+        match self {
+            Self::Visible { row, col } => Self::Visible {
+                row: row.clamp(1, size.rows()),
+                col: col.clamp(1, size.cols()),
+            },
+            Self::Hidden => Self::Hidden,
+        }
+    }
+
     fn write(self, output: &mut Vec<u8>) {
         if let Self::Visible { row, col } = self {
             output.extend_from_slice(format!("\x1b[{row};{col}H\x1b[?25h").as_bytes());
@@ -64,10 +74,69 @@ fn prompt_column(width: u16, prompt: &str) -> u16 {
     u16::try_from(column).unwrap_or(u16::MAX) + 1
 }
 
+fn pane_row(
+    screen: &vt100::Screen,
+    row: u16,
+    cols: usize,
+) -> impl Iterator<Item = (usize, Option<&vt100::Cell>, Option<&Arc<String>>)> {
+    let cells = screen.row_cells(row).unwrap_or_default();
+    let mut links = screen.row_hyperlinks(row).iter().peekable();
+    (0..cols).map(move |col| {
+        let cell = cells.get(col).filter(|cell| !cell.is_wide() || col + 1 < cols);
+        let link = links.next_if(|(index, _)| usize::from(*index) == col).map(|(_, link)| link);
+        (col, cell, link)
+    })
+}
+
 impl DisplaySnapshot<'_> {
-    pub(super) fn compose(&self, clear: bool, effect: Option<&[u8]>) -> DisplayFrame {
+    #[cfg(test)]
+    pub(super) fn assert_direct_equivalence(self, size: Size) {
+        use std::num::NonZeroU16;
+
+        let mut oracle = vt100::Parser::new(
+            NonZeroU16::new(size.rows()).unwrap(),
+            NonZeroU16::new(size.cols()).unwrap(),
+            0,
+        );
+        oracle.process(&self.compose(true, None).bytes);
+        let mut encoder = AttachEncoder::default();
+        let mut direct = vt100::Parser::new(
+            NonZeroU16::new(size.rows()).unwrap(),
+            NonZeroU16::new(size.cols()).unwrap(),
+            0,
+        );
+        encoder.deliver(encoder.encode(self.record(None), size, false), size, |bytes| {
+            direct.process(bytes);
+            Ok(())
+        }).unwrap();
+        for row in 0..size.rows() {
+            for col in 0..size.cols() {
+                let expected = oracle.screen().cell(row, col).unwrap();
+                let actual = direct.screen().cell(row, col).unwrap();
+                assert_eq!(actual.contents().trim_end_matches(' '), expected.contents().trim_end_matches(' '), "cell {row},{col}");
+                assert_eq!(actual.is_wide(), expected.is_wide(), "cell {row},{col}");
+                assert_eq!(actual.is_wide_continuation(), expected.is_wide_continuation(), "cell {row},{col}");
+                if !actual.is_wide_continuation() {
+                    assert_eq!(CellStyle::from_cell(actual), CellStyle::from_cell(expected), "cell {row},{col}");
+                }
+            }
+        }
+        assert_eq!(direct.screen().hide_cursor(), oracle.screen().hide_cursor());
+        if !oracle.screen().hide_cursor() {
+            assert_eq!(direct.screen().cursor_position(), oracle.screen().cursor_position());
+        }
+    }
+
+    pub(super) fn record(self, effect: Option<Effect>) -> PendingFrame {
+        let mut input = SurfaceInput::default();
+        let cursor = self.draw(&mut input);
+        PendingFrame {
+            input, cursor, modes: self.modes, effect, forced_sync_revision: self.forced_sync_revision,
+        }
+    }
+
+    fn draw(&self, output: &mut SurfaceInput) -> DisplayCursor {
         let Self { session, window, client, options, message, history_limit, .. } = *self;
-        let mut status_output = Vec::new();
         let active = window.active();
         let copy = client.and(active.and_then(|pane| pane.copy_mode.as_ref()));
         let prompt = client.and_then(|client| client.prompt.as_ref());
@@ -88,33 +157,6 @@ impl DisplaySnapshot<'_> {
                     .or_else(|| copy.and_then(|mode| mode.prompt_cursor_display()))
             })
             .flatten();
-        render_status_line(
-            &mut status_output,
-            session,
-            window,
-            client.is_some_and(|client| client.prefix_pending),
-            options,
-            message,
-            status_prompt_message.as_deref(),
-        );
-        let mut output = Vec::new();
-        let mut must_deliver = effect.is_some();
-        if let Some(modes) = &self.modes {
-            if let Some(begin) = modes.capabilities.sync_begin {
-                output.extend_from_slice(begin);
-            }
-            let start = output.len();
-            terminal::mode_diff(modes.previous, modes.desired, &modes.capabilities, &mut output);
-            must_deliver |= start != output.len();
-        }
-        if clear {
-            output.extend_from_slice(b"\x1b[?25l\x1b[2J\x1b[H\x1b[0m");
-        } else {
-            output.extend_from_slice(b"\x1b[?25l\x1b[H\x1b[0m");
-        }
-        if let Some(effect) = effect {
-            output.extend_from_slice(effect);
-        }
         let mut cursor = DisplayCursor::Hidden;
         for pane in &window.panes {
             let content_rect =
@@ -139,100 +181,31 @@ impl DisplaySnapshot<'_> {
                     };
                 }
                 let screen = parser.screen();
-                let lines = screen.rows(0, content_rect.cols).collect::<Vec<_>>();
-                let styles = (0..content_rect.rows)
-                    .map(|row| {
-                        (0..content_rect.cols)
-                            .map(|col| {
-                                screen
-                                    .cell(row, col)
-                                    .map(CellStyle::from_cell)
-                                    .unwrap_or_default()
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>();
-                let style_at = |row: u16, col: usize| {
-                    styles
-                        .get(usize::from(row))
-                        .and_then(|row| row.get(col))
-                        .copied()
-                        .unwrap_or_default()
-                };
-                let mut cell_style = CellStyle::default();
                 for row in 0..content_rect.rows {
-                    output.extend_from_slice(
-                        format!("\x1b[{};{}H", content_rect.y + row + 1, content_rect.x + 1)
-                            .as_bytes(),
-                    );
-                    let line = lines
-                        .get(usize::from(row))
-                        .map(String::as_str)
-                        .unwrap_or("");
+                    output.position(content_rect.y + row + 1, content_rect.x + 1);
                     let logical_row = viewport_start + usize::from(row);
                     if line_number_width > 0 {
-                        output.extend_from_slice(b"\x1b[2m");
-                        output.extend_from_slice(
-                            format!(
-                                "{:>width$} ",
-                                mode.line_number_value(logical_row),
-                                width = line_number_width.saturating_sub(1)
-                            )
-                            .as_bytes(),
-                        );
-                        output.extend_from_slice(b"\x1b[0m");
+                        output.style(CellStyle { dim: true, ..CellStyle::default() });
+                        output.text(&format!(
+                            "{:>width$} ",
+                            mode.line_number_value(logical_row),
+                            width = line_number_width.saturating_sub(1)
+                        ));
                     }
                     let content_cols =
                         usize::from(content_rect.cols).saturating_sub(line_number_width);
-                    let mut display_col = 0usize;
-                    for (char_col, character) in line.chars().enumerate() {
-                        if display_col >= content_cols {
-                            break;
+                    let cursor_on_row = !hide_position && cursor_row == usize::from(row);
+                    let mut char_col = 0;
+                    output.pane_cells(pane_row(screen, row, content_cols).map(|(col, cell, link)| {
+                        let inverse = mode.cell_selected(logical_row, char_col)
+                            || (cursor_on_row && cursor_col == col);
+                        if !cell.is_some_and(vt100::Cell::is_wide_continuation) {
+                            char_col += 1;
                         }
-                        let style = style_at(row, char_col);
-                        append_cell_style(&mut output, &mut cell_style, style);
-                        let selected = mode.cell_selected(logical_row, char_col);
-                        let cursor = !hide_position
-                            && cursor_row == usize::from(row)
-                            && cursor_col == display_col;
-                        if selected || cursor {
-                            output.extend_from_slice(b"\x1b[7m");
-                        }
-                        let mut encoded = [0u8; 4];
-                        output.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
-                        if selected || cursor {
-                            output.extend_from_slice(b"\x1b[27m");
-                            if style.inverse {
-                                output.extend_from_slice(b"\x1b[7m");
-                            }
-                        }
-                        display_col += if crate::cells::is_wide(character) {
-                            2
-                        } else {
-                            1
-                        };
-                    }
-                    while display_col < content_cols {
-                        let style = style_at(row, display_col);
-                        append_cell_style(&mut output, &mut cell_style, style);
-                        let selected = mode.cell_selected(logical_row, display_col);
-                        let cursor = !hide_position
-                            && cursor_row == usize::from(row)
-                            && cursor_col == display_col;
-                        if selected || cursor {
-                            output.extend_from_slice(b"\x1b[7m");
-                        }
-                        output.push(b' ');
-                        if selected || cursor {
-                            output.extend_from_slice(b"\x1b[27m");
-                            if style.inverse {
-                                output.extend_from_slice(b"\x1b[7m");
-                            }
-                        }
-                        display_col += 1;
-                    }
-                    output.extend_from_slice(b"\x1b[0m\x1b[K");
-                    cell_style = CellStyle::default();
+                        (cell, inverse, link)
+                    }));
+                    output.style(CellStyle::default());
+                    output.erase_line();
                 }
                 let position_format = window
                     .options
@@ -241,13 +214,14 @@ impl DisplaySnapshot<'_> {
                     .map(String::as_str)
                     .unwrap_or("#[align=right][#{copy_position}/#{copy_position_limit}]");
                 render_copy_mode_position(
-                    &mut output,
+                    output,
                     content_rect,
                     mode,
                     parser,
                     position_format,
                     options,
                 );
+                output.style(CellStyle::default());
             } else {
                 let screen = pane.parser.screen();
                 if pane.id == window.active_pane && !screen.hide_cursor() && !pane.dead {
@@ -257,69 +231,43 @@ impl DisplaySnapshot<'_> {
                         col: content_rect.x + col.min(content_rect.cols.saturating_sub(1)) + 1,
                     };
                 }
-                let mut cell_style = CellStyle::default();
                 for row in 0..content_rect.rows {
-                    output.extend_from_slice(
-                        format!("\x1b[{};{}H", content_rect.y + row + 1, content_rect.x + 1)
-                            .as_bytes(),
-                    );
-                    for col in 0..content_rect.cols {
-                        if let Some(cell) = screen.cell(row, col) {
-                            if cell.is_wide_continuation() {
-                                continue;
-                            }
-                            let style = CellStyle::from_cell(cell);
-                            append_cell_style(&mut output, &mut cell_style, style);
-                            let contents = cell.contents();
-                            if contents.is_empty() {
-                                output.push(b' ');
-                            } else {
-                                output.extend_from_slice(contents.as_bytes());
-                            }
-                        } else {
-                            output.push(b' ');
-                        }
-                    }
-                    output.extend_from_slice(b"\x1b[0m\x1b[K");
-                    cell_style = CellStyle::default();
+                    output.position(content_rect.y + row + 1, content_rect.x + 1);
+                    output.pane_cells(pane_row(screen, row, usize::from(content_rect.cols))
+                        .map(|(_, cell, link)| (cell, false, link)));
+                    output.style(CellStyle::default());
+                    output.erase_line();
                 }
             }
             render_pane_scrollbar(
-                &mut output,
+                output,
                 pane,
                 &window.options,
                 options,
                 history_limit,
             );
         }
-        let mut layout = Vec::new();
-        for pane in &window.panes {
-            layout.extend_from_slice(&pane.id.to_le_bytes());
-            for value in [pane.rect.x, pane.rect.y, pane.rect.cols, pane.rect.rows] {
-                layout.extend_from_slice(&value.to_le_bytes());
-            }
-        }
-        layout.push(u8::from(window.zoomed));
-        let separators_start = output.len();
-        render_layout_separators(&mut output, window);
-        layout.extend_from_slice(&output[separators_start..]);
+        output.chrome();
+        render_layout_separators(output, window);
         if let Some(message) = pane_prompt_message
             && let Some(active) = window
                 .panes
                 .iter()
                 .find(|pane| pane.id == window.active_pane)
         {
-            output.extend_from_slice(
-                format!(
-                    "\x1b[{};{}H\x1b[K{}",
-                    active.rect.y.saturating_add(active.rect.rows),
-                    active.rect.x + 1,
-                    message
-                )
-                .as_bytes(),
-            );
+            output.position(active.rect.y.saturating_add(active.rect.rows), active.rect.x + 1);
+            output.erase_line();
+            output.text(&message);
         }
-        output.extend_from_slice(&status_output);
+        render_status_line(
+            output,
+            session,
+            window,
+            client.is_some_and(|client| client.prefix_pending),
+            options,
+            message,
+            status_prompt_message.as_deref(),
+        );
         if let Some(prompt) = status_prompt_cursor.as_deref() {
             let top = options.get("status-position").is_some_and(|value| value == "top");
             cursor = DisplayCursor::Visible {
@@ -334,41 +282,43 @@ impl DisplaySnapshot<'_> {
                 col: active.rect.x + prompt_column(active.rect.cols, &prompt.cursor_display()),
             };
         }
-        cursor.write(&mut output);
-        let overlay_start = output.len();
         if let Some(tree_mode) = client.and_then(|client| client.tree_mode.as_ref()) {
-            render_tree_mode_overlay(&mut output, tree_mode, session.size);
+            render_tree_mode_overlay(output, tree_mode, session.size);
+            cursor = DisplayCursor::Hidden;
         } else if let Some(buffer_mode) = client.and_then(|client| client.buffer_mode.as_ref()) {
-            render_buffer_mode_overlay(&mut output, buffer_mode, session.size);
+            render_buffer_mode_overlay(output, buffer_mode, session.size);
+            cursor = DisplayCursor::Hidden;
         } else if let Some(client_mode) = client.and_then(|client| client.client_mode.as_ref()) {
-            render_client_mode_overlay(&mut output, client_mode, session.size);
+            render_client_mode_overlay(output, client_mode, session.size);
+            cursor = DisplayCursor::Hidden;
         } else if let Some(panes_mode) = client.and_then(|client| client.panes_mode.as_ref()) {
-            render_panes_mode_overlay(&mut output, panes_mode, session.size);
+            render_panes_mode_overlay(output, panes_mode, session.size);
+            cursor = DisplayCursor::Hidden;
         }
-        let overlays = output[overlay_start..].to_vec();
-        if let Some(end) = self.modes.as_ref().and_then(|modes| modes.capabilities.sync_end) {
-            output.extend_from_slice(end);
-        }
-        DisplayFrame {
-            bytes: output,
-            chrome: DisplayChrome {
-                forced_sync_revision: self.forced_sync_revision,
-                status: status_output,
-                layout,
-                overlays,
-            },
-            modes: self.modes.as_ref().map(|modes| modes.desired),
-            must_deliver,
-        }
+        cursor
     }
 }
 
 #[derive(Default)]
 pub(super) struct AttachEncoder {
     size: Option<Size>,
-    parser: Option<vt100::Parser>,
-    chrome: Option<DisplayChrome>,
-    previous: Vec<u8>,
+    previous: Option<ComposedFrame>,
+    forced_sync_revision: u64,
+}
+
+pub(super) struct PendingFrame {
+    input: SurfaceInput,
+    cursor: DisplayCursor,
+    modes: Option<DisplayModes>,
+    effect: Option<Effect>,
+    forced_sync_revision: u64,
+}
+
+pub(super) struct AttachFrame {
+    surface: ComposedFrame,
+    bytes: Vec<u8>,
+    pub(super) modes: Option<terminal::TerminalModes>,
+    forced_sync_revision: u64,
 }
 
 const MAX_EFFECT_RECORDS: usize = 256;
@@ -454,78 +404,62 @@ impl AttachEncoder {
         redraw || self.size != Some(size)
     }
 
-    pub(super) fn deliver(
-        &mut self,
-        frame: DisplayFrame,
-        size: Size,
-        redraw: bool,
-        write: impl FnOnce(&[u8]) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let chrome_redrawn = self.chrome.as_ref() != Some(&frame.chrome);
-        self.deliver_bytes(frame.bytes, size, redraw, chrome_redrawn, frame.must_deliver, write)?;
-        self.chrome = Some(frame.chrome);
-        Ok(())
+    pub(super) fn encode(&self, frame: PendingFrame, size: Size, redraw: bool) -> AttachFrame {
+        let PendingFrame { input, cursor, modes, effect, forced_sync_revision } = frame;
+        let surface = input.compose(size, cursor);
+        let clear = self.needs_clear(size, redraw);
+        let previous = if clear { None } else { self.previous.as_ref() };
+        let mut bytes = Vec::new();
+        if let Some(modes) = &modes {
+            terminal::mode_diff(modes.previous, modes.desired, &modes.capabilities, &mut bytes);
+        }
+        let sync = clear
+            || !bytes.is_empty()
+            || effect.is_some()
+            || self.forced_sync_revision != forced_sync_revision
+            || previous.is_some_and(|previous| !previous.same_chrome(&surface));
+        if clear {
+            bytes.extend_from_slice(b"\x1b[?25l\x1b[2J\x1b[H\x1b[0m");
+        }
+        if let Some(effect) = effect {
+            bytes.extend_from_slice(effect.bytes());
+        }
+        surface.encode(previous, &mut bytes);
+        if sync && !bytes.is_empty()
+            && let Some(modes) = &modes
+            && let (Some(begin), Some(end)) = (modes.capabilities.sync_begin, modes.capabilities.sync_end)
+        {
+            bytes.splice(..0, begin.iter().copied());
+            bytes.extend_from_slice(end);
+        }
+        AttachFrame {
+            surface,
+            bytes,
+            modes: modes.map(|modes| modes.desired),
+            forced_sync_revision,
+        }
     }
 
-    fn deliver_bytes(
+    pub(super) fn deliver(
         &mut self,
-        full: Vec<u8>,
+        frame: AttachFrame,
         size: Size,
-        redraw: bool,
-        chrome_redrawn: bool,
-        must_deliver: bool,
         write: impl FnOnce(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        let render = if self.needs_clear(size, redraw) {
-            self.previous = Vec::new();
-            self.parser = Some(vt100::Parser::new(
-                NonZeroU16::new(size.rows().max(1)).unwrap(),
-                NonZeroU16::new(size.cols().max(1)).unwrap(),
-                10_000,
-            ));
-            self.parser.as_mut().unwrap().process(&full);
-            full
-        } else {
-            let parser = self.parser.as_mut().expect("parser for delivered size");
-            let before = parser.screen().clone();
-            parser.process(&full);
-            let after = parser.screen();
-            // Screen diffs cannot represent OSC/DCS or bell delivery.
-            if must_deliver
-                || full.windows(2).any(|bytes| bytes == b"\x1b]" || bytes == b"\x1bP")
-                || full.contains(&0x07)
-            {
-                full
-            } else {
-                match render_screen_delta(&before, after) {
-                    Ok(Some(delta)) if chrome_redrawn && full.starts_with(terminal::SYNC_BEGIN) => {
-                        let mut bracketed = terminal::SYNC_BEGIN.to_vec();
-                        bracketed.extend_from_slice(&delta);
-                        bracketed.extend_from_slice(terminal::SYNC_END);
-                        bracketed
-                    }
-                    Ok(Some(delta)) => delta,
-                    Ok(None) => Vec::new(),
-                    Err(()) => full,
-                }
-            }
-        };
-        if !render.is_empty() && (must_deliver || render != self.previous) {
-            if let Err(error) = write(&render) {
-                *self = Self::default();
-                return Err(error);
-            }
-            if must_deliver {
-                self.previous = Vec::new();
-            } else {
-                self.previous = render;
-            }
+        if !frame.bytes.is_empty()
+            && let Err(error) = write(&frame.bytes)
+        {
+            *self = Self::default();
+            return Err(error);
         }
+        self.previous = Some(frame.surface);
+        self.forced_sync_revision = frame.forced_sync_revision;
         self.size = Some(size);
         Ok(())
     }
 }
 
+#[cfg(test)]
 pub(super) fn render_screen_delta(
     previous: &vt100::Screen,
     current: &vt100::Screen,
@@ -658,15 +592,22 @@ mod tests {
         let size = Size::new(12, 5);
         let mut encoder = AttachEncoder::default();
         let mut observed = Vec::new();
+        let bell = |encoder: &AttachEncoder| encoder.encode(PendingFrame {
+            input: SurfaceInput::default(),
+            cursor: DisplayCursor::Hidden,
+            modes: None,
+            effect: Some(Effect::Bell),
+            forced_sync_revision: 0,
+        }, size, false);
         for _ in 0..2 {
-            encoder.deliver_bytes(b"\x07".to_vec(), size, false, false, true, |bytes| {
-                observed.extend_from_slice(bytes);
+            encoder.deliver(bell(&encoder), size, |bytes| {
+                observed.extend(bytes.iter().copied().filter(|byte| *byte == 7));
                 Ok(())
             }).expect("deliver bell");
         }
         assert_eq!(observed, b"\x07\x07");
         let mut writer = PartialWriter(0);
-        let error = encoder.deliver_bytes(b"\x07".to_vec(), size, false, false, true, |bytes| {
+        let error = encoder.deliver(bell(&encoder), size, |bytes| {
             crate::protocol::write_render(&mut writer, bytes)
         }).expect_err("partial frame is not delivered");
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);

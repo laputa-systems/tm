@@ -97,6 +97,7 @@ impl Colour {
     }
 }
 
+#[cfg(test)]
 impl Colour {
     pub(crate) fn sgr(self, background: bool) -> String {
         let base: u16 = if background { 40 } else { 30 };

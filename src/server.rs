@@ -44,9 +44,9 @@ use crate::terminal;
 
 mod render;
 
-use render::{AttachEncoder, DisplayFrame, DisplayModes, DisplaySnapshot, Effect, Effects};
+use render::{AttachEncoder, DisplayModes, DisplaySnapshot, Effect, Effects, PendingFrame, SurfaceInput};
 #[cfg(test)]
-use render::render_screen_delta;
+use render::{DisplayFrame, render_screen_delta};
 
 type SharedState = Arc<Mutex<ServerState>>;
 type CommandResult = Result<String, String>;
@@ -993,26 +993,37 @@ fn attach_client(
                     }
                     continue;
                 }
-                let redraw = state
-                    .clients
-                    .get_mut(&client_id)
-                    .is_some_and(|client| std::mem::take(&mut client.redraw_requested));
-                let clear_screen = encoder.needs_clear(render_size, redraw);
-                let Some((frame, effect_id)) = state.prepare_attach_frame(session_id, client_id, clear_screen)
+                let redraw = client.redraw_requested;
+                let generation = state.display_generation;
+                let Some((frame, effect_id)) = state.record_attach_frame(session_id, client_id)
                 else {
                     break None;
                 };
-                break Some((frame, effect_id, render_size, revision, redraw));
+                break Some((frame, effect_id, render_size, revision, generation, redraw));
             },
             Err(_) => None,
         };
-        let Some((frame, effect_id, render_size, render_revision, redraw)) = next_render else {
+        let Some((frame, effect_id, render_size, render_revision, generation, redraw)) = next_render else {
             break;
         };
+        let frame = encoder.encode(frame, render_size, redraw);
+        {
+            let Ok(mut state) = shared.lock() else {
+                break;
+            };
+            if !alive.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            match state.claim_attach_frame(client_id, generation, render_size, effect_id, frame.modes) {
+                AttachClaim::Ready => {}
+                AttachClaim::Stale => continue,
+                AttachClaim::Closed => break,
+            }
+        }
         observed_revision = Some(render_revision);
         last_render_at = Instant::now();
         if encoder
-            .deliver(frame, render_size, redraw, |bytes| {
+            .deliver(frame, render_size, |bytes| {
                 write_render(&mut stream, bytes)?;
                 stream.flush()
             })
@@ -1058,6 +1069,7 @@ struct ServerState {
     // Monotonic generation for screen-affecting state. Attach clients wait
     // for this to change instead of rebuilding an unchanged frame on a timer.
     render_revision: u64,
+    display_generation: u64,
     forced_sync_revision: u64,
     sessions: Vec<Session>,
     next_session_id: u64,
@@ -1229,15 +1241,19 @@ impl RenderBenchmark {
     fn render(&mut self, redraw: bool) -> Vec<u8> {
         let (frame, effect_id) = self
             .state
-            .prepare_attach_frame(
-                self.session_id,
-                self.client_id,
-                self.encoder.needs_clear(self.size, redraw),
-            )
+            .record_attach_frame(self.session_id, self.client_id)
             .expect("render benchmark session");
+        let frame = self.encoder.encode(frame, self.size, redraw);
+        let client = self.state.clients.get_mut(&self.client_id).expect("benchmark client");
+        if let Some(id) = effect_id {
+            client.effects.begin_delivery(id);
+        }
+        if let Some(modes) = frame.modes {
+            client.modes = modes;
+        }
         let mut output = Vec::new();
         self.encoder
-            .deliver(frame, self.size, redraw, |bytes| {
+            .deliver(frame, self.size, |bytes| {
                 output.extend_from_slice(bytes);
                 Ok(())
             })
@@ -1322,6 +1338,13 @@ impl PipeHelper {
             }
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AttachClaim {
+    Ready,
+    Stale,
+    Closed,
 }
 
 struct AttachedClient {
@@ -1869,6 +1892,7 @@ impl ServerState {
     fn new() -> Self {
         Self {
             render_revision: 0,
+            display_generation: 0,
             forced_sync_revision: 0,
             sessions: Vec::new(),
             next_session_id: 0,
@@ -1913,6 +1937,7 @@ impl ServerState {
     }
 
     fn mark_render_dirty(&mut self) {
+        self.display_generation = self.display_generation.wrapping_add(1);
         if self.sessions.is_empty()
             && let Some(gate) = &self.shutdown
         {
@@ -5724,11 +5749,11 @@ impl ServerState {
                 PaneDisplayEntry {
                     pane_id: pane.id,
                     index: pane.index,
-                    text: render_status_styles(&render_format_with_options(
+                    text: render_format_with_options(
                         display_format,
                         &values,
                         &self.global_options,
-                    )),
+                    ),
                 }
             })
             .collect::<Vec<_>>();
@@ -9360,6 +9385,48 @@ impl ServerState {
         })
     }
 
+    fn record_attach_frame(
+        &mut self,
+        session_id: u64,
+        client_id: u64,
+    ) -> Option<(PendingFrame, Option<u64>)> {
+        self.prepare_display_copy_sources(session_id)?;
+        let snapshot = self.display_snapshot(session_id, Some(client_id))?;
+        let effect = snapshot.client?.effects.front(self.render_revision);
+        let effect_id = effect.map(|record| record.id);
+        let frame = snapshot.record(effect.map(|record| record.effect.clone()));
+        Some((frame, effect_id))
+    }
+
+    fn claim_attach_frame(
+        &mut self,
+        client_id: u64,
+        generation: u64,
+        size: Size,
+        effect_id: Option<u64>,
+        modes: Option<terminal::TerminalModes>,
+    ) -> AttachClaim {
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return AttachClaim::Closed;
+        };
+        if client.detach_requested || client.effects.overflowed {
+            return AttachClaim::Closed;
+        }
+        if self.display_generation != generation || client.size != size {
+            return AttachClaim::Stale;
+        }
+        client.redraw_requested = false;
+        if let Some(id) = effect_id {
+            client.effects.begin_delivery(id);
+        }
+        if let Some(modes) = modes {
+            // Restore must also cover a mode change in a write that is in flight.
+            client.modes = modes;
+        }
+        AttachClaim::Ready
+    }
+
+    #[cfg(test)]
     fn prepare_attach_frame(
         &mut self,
         session_id: u64,
@@ -9370,13 +9437,13 @@ impl ServerState {
         let snapshot = self.display_snapshot(session_id, Some(client_id))?;
         let effect = snapshot.client?.effects.front(self.render_revision);
         let effect_id = effect.map(|record| record.id);
+        let modes = snapshot.modes.as_ref().map(|modes| modes.desired);
         let frame = snapshot.compose(clear, effect.map(|record| record.effect.bytes()));
         let client = self.clients.get_mut(&client_id)?;
         if let Some(id) = effect_id {
             client.effects.begin_delivery(id);
         }
-        if let Some(modes) = frame.modes {
-            // Restore must also cover a mode change in a write that is in flight.
+        if let Some(modes) = modes {
             client.modes = modes;
         }
         Some((frame, effect_id))
@@ -10554,7 +10621,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn render_copy_mode_position(
-    output: &mut Vec<u8>,
+    output: &mut SurfaceInput,
     rect: Rect,
     mode: &CopyModeState,
     parser: &Parser,
@@ -10610,18 +10677,12 @@ fn render_copy_mode_position(
         "centre" | "center" => content_cols.saturating_sub(width) / 2,
         _ => content_cols.saturating_sub(width),
     } + line_number_width;
-    output.extend_from_slice(
-        format!(
-            "\x1b[{};{}H",
-            rect.y.saturating_add(1),
-            rect.x
-                .saturating_add(u16::try_from(offset).unwrap_or(u16::MAX))
-                + 1
-        )
-        .as_bytes(),
+    output.position(
+        rect.y.saturating_add(1),
+        rect.x.saturating_add(u16::try_from(offset).unwrap_or(u16::MAX)) + 1,
     );
-    output.extend_from_slice(render_status_styles(&expanded).as_bytes());
-    output.extend_from_slice(b"\x1b[K");
+    draw_status_styles(output, &expanded, CellStyle::default());
+    output.erase_line();
 }
 
 fn copy_mode_line_number_width_from_mode(mode: &CopyModeState, parser: &Parser) -> usize {
@@ -10842,7 +10903,7 @@ fn pane_content_rect(
 }
 
 fn render_pane_scrollbar(
-    output: &mut Vec<u8>,
+    output: &mut SurfaceInput,
     pane: &Pane,
     window_options: &HashMap<String, String>,
     global: &HashMap<String, String>,
@@ -10869,17 +10930,14 @@ fn render_pane_scrollbar(
     };
     let (track_bg, track_fg) = scrollbar_style_codes(bg, fg, false);
     let (slider_bg, slider_fg) = scrollbar_style_codes(bg, fg, true);
+    let padding = " ".repeat(layout.pad);
+    let bar = " ".repeat(layout.width);
     for row in 0..usize::from(pane.rect.rows) {
-        let terminal_row = pane_y.saturating_add(row).saturating_add(1);
+        let terminal_row = (pane_y + row + 1) as u16;
         if layout.pad > 0 {
-            output.extend_from_slice(
-                format!(
-                    "\x1b[{terminal_row};{}H\x1b[0m{}",
-                    pad_x.saturating_add(1),
-                    " ".repeat(layout.pad)
-                )
-                .as_bytes(),
-            );
+            output.position(terminal_row, (pad_x + 1) as u16);
+            output.style(CellStyle::default());
+            output.text(&padding);
         }
         let slider =
             row >= layout.slider_top && row < layout.slider_top.saturating_add(layout.slider_rows);
@@ -10888,14 +10946,14 @@ fn render_pane_scrollbar(
         } else {
             (track_bg, track_fg)
         };
-        output.extend_from_slice(
-            format!(
-                "\x1b[{terminal_row};{}H\x1b[{background}m\x1b[{foreground}m{}\x1b[0m",
-                scrollbar_x.saturating_add(1),
-                " ".repeat(layout.width)
-            )
-            .as_bytes(),
-        );
+        output.position(terminal_row, (scrollbar_x + 1) as u16);
+        output.style(CellStyle {
+            bg: basic_display_colour(background - 10),
+            fg: basic_display_colour(foreground),
+            ..CellStyle::default()
+        });
+        output.text(&bar);
+        output.style(CellStyle::default());
     }
 }
 
@@ -10930,7 +10988,7 @@ struct CellStyle {
     inverse: bool,
 }
 
-fn render_layout_separators(output: &mut Vec<u8>, window: &Window) {
+fn render_layout_separators(output: &mut SurfaceInput, window: &Window) {
     if window.zoomed {
         return;
     }
@@ -10968,21 +11026,13 @@ fn render_layout_separators(output: &mut Vec<u8>, window: &Window) {
                 }
             })
             .unwrap_or(32);
-        let style = active
-            .then_some(active_color)
-            .map_or_else(String::new, |color| format!("\x1b[{color}m"));
-        let reset = if active { "\x1b[39m" } else { "" };
-        output.extend_from_slice(
-            format!(
-                "\x1b[{};{}H\x1b[0m{}{}{}",
-                y.saturating_add(1),
-                x.saturating_add(1),
-                style,
-                glyph,
-                reset
-            )
-            .as_bytes(),
-        );
+        output.position(y.saturating_add(1), x.saturating_add(1));
+        output.style(CellStyle {
+            fg: if active { basic_display_colour(active_color) } else { Color::Default },
+            ..CellStyle::default()
+        });
+        output.text(glyph);
+        output.style(CellStyle::default());
     }
 }
 
@@ -11094,7 +11144,7 @@ fn append_cell_style(output: &mut Vec<u8>, current: &mut CellStyle, style: CellS
 /// one, which avoids the visible clear-and-repaint flash while keeping stale
 /// tails erased with `EL`.
 fn render_status_line(
-    output: &mut Vec<u8>,
+    output: &mut SurfaceInput,
     session: &Session,
     active_window: &Window,
     client_prefix: bool,
@@ -11130,12 +11180,14 @@ fn render_status_line(
     } else {
         session.size.rows().max(1)
     };
-    output.extend_from_slice(format!("\x1b[{row};1H\x1b[K").as_bytes());
-    append_status_base(output, options);
+    output.position(row, 1);
+    output.erase_line();
+    let base = status_base_style(options);
+    output.style(base);
     if let Some(message) = message.or(prompt) {
         let message = message.lines().next().unwrap_or("");
-        output.extend_from_slice(take_display_width(message, cols, false).as_bytes());
-        output.extend_from_slice(b"\x1b[0m");
+        output.text(&take_display_width(message, cols, false));
+        output.style(CellStyle::default());
         return;
     }
     let left_format = options.get("status-left").map_or("", String::as_str);
@@ -11182,14 +11234,13 @@ fn render_status_line(
         .position(|window| window.index == session.active_window)
         .unwrap_or(0);
     let (start, end) = visible_window_range(&windows, active_position, window_area);
-    output.extend_from_slice(left.styled.as_bytes());
-    output.extend_from_slice(b"\x1b[0m");
-    append_status_base(output, options);
+    draw_status_styles(output, &left.styled, base);
+    output.style(base);
     let mut used = left.plain_width();
     if start < end {
         for (index, window) in windows.iter().enumerate().take(end).skip(start) {
             if index > start {
-                output.push(b' ');
+                output.text(" ");
                 used += 1;
             }
             let styled = if window.plain_width() <= window_area {
@@ -11197,32 +11248,46 @@ fn render_status_line(
             } else {
                 window.plain.as_str()
             };
-            if session.windows[index].index == session.active_window {
-                output.extend_from_slice(b"\x1b[4m");
-            }
-            output.extend_from_slice(styled.as_bytes());
-            output.extend_from_slice(b"\x1b[0m");
-            append_status_base(output, options);
+            draw_status_styles(output, styled, CellStyle {
+                underline: session.windows[index].index == session.active_window,
+                ..base
+            });
+            output.style(base);
             used += window.plain_width();
         }
     }
     let right_width = if right.plain.is_empty() { 0 } else { right.plain_width() };
-    output.extend(std::iter::repeat_n(b' ', cols.saturating_sub(used + right_width)));
+    output.text(&" ".repeat(cols.saturating_sub(used + right_width)));
     if right_width > 0 {
-        output.extend_from_slice(right.styled.as_bytes());
+        draw_status_styles(output, &right.styled, base);
     }
-    output.extend_from_slice(b"\x1b[0m");
+    output.style(CellStyle::default());
 }
 
-fn append_status_base(output: &mut Vec<u8>, options: &HashMap<String, String>) {
-    for (key, fallback, background) in [("status-bg", "black", true), ("status-fg", "white", false)] {
-        let colour = options
+fn status_base_style(options: &HashMap<String, String>) -> CellStyle {
+    let colour = |key: &str, fallback: Color| {
+        options
             .get(key)
             .and_then(|value| Colour::parse(value))
-            .or_else(|| Colour::parse(fallback));
-        if let Some(colour) = colour {
-            output.extend_from_slice(colour.sgr(background).as_bytes());
-        }
+            .map_or(fallback, |colour| match colour {
+                Colour::Basic(code @ 0..=7) | Colour::Indexed(code) => Color::Idx(code),
+                Colour::Basic(code) => basic_display_colour(code),
+                Colour::Rgb(r, g, b) => Color::Rgb(r, g, b),
+                Colour::Default | Colour::Terminal | Colour::Theme(_) => Color::Default,
+            })
+    };
+    CellStyle {
+        bg: colour("status-bg", Color::Idx(0)),
+        fg: colour("status-fg", Color::Idx(7)),
+        ..CellStyle::default()
+    }
+}
+
+fn basic_display_colour(code: u8) -> Color {
+    match code {
+        30..=37 => Color::Idx(code - 30),
+        90..=97 => Color::Idx(code - 90 + 8),
+        _ => Color::Default,
     }
 }
 
@@ -11350,39 +11415,31 @@ fn render_status_span(
     ];
     let expanded = render_format_with_options(&format, &values, options);
     StatusSpan {
-        styled: render_status_styles(&expanded),
+        styled: expanded.clone(),
         plain: strip_status_styles(&expanded),
     }
 }
 
-fn render_status_styles(value: &str) -> String {
-    let mut output = String::new();
-    let mut index = 0;
-    while index < value.len() {
-        if value[index..].starts_with("#[")
-            && let Some(end) = value[index + 2..].find(']')
-        {
-            let style = &value[index + 2..index + 2 + end];
-            output.push_str(match style {
-                "dim" => "\x1b[2m",
-                "fg=green" => "\x1b[32m",
-                "fg=yellow" => "\x1b[33m",
-                "fg=red" => "\x1b[31m",
-                "fg=white" => "\x1b[37m",
-                "default" => "\x1b[0m",
-                _ => "",
-            });
-            index += end + 3;
-            continue;
+fn draw_status_styles(output: &mut SurfaceInput, mut text: &str, mut style: CellStyle) {
+    output.style(style);
+    while let Some((plain, rest)) = text.split_once("#[") {
+        let Some((directive, tail)) = rest.split_once(']') else {
+            break;
+        };
+        output.text(plain);
+        match directive {
+            "dim" => style.dim = true,
+            "fg=green" => style.fg = Color::Idx(2),
+            "fg=yellow" => style.fg = Color::Idx(3),
+            "fg=red" => style.fg = Color::Idx(1),
+            "fg=white" => style.fg = Color::Idx(7),
+            "default" => style = CellStyle::default(),
+            _ => {}
         }
-        let character = value[index..]
-            .chars()
-            .next()
-            .expect("status format index is on a character boundary");
-        output.push(character);
-        index += character.len_utf8();
+        output.style(style);
+        text = tail;
     }
-    output
+    output.text(text);
 }
 
 fn wildcard_or_prefix(value: &str, pattern: &str) -> bool {
@@ -11465,8 +11522,7 @@ fn capture_absolute_offset(offset: i32, history_rows: usize) -> usize {
     }
 }
 
-fn render_tree_mode_overlay(output: &mut Vec<u8>, mode: &TreeMode, size: Size) {
-    output.extend_from_slice(b"\x1b[?25l");
+fn render_tree_mode_overlay(output: &mut SurfaceInput, mode: &TreeMode, size: Size) {
     let rows = usize::from(size.rows().max(1));
     let cols = usize::from(size.cols().max(1));
     let visible = rows.saturating_sub(1);
@@ -11477,14 +11533,11 @@ fn render_tree_mode_overlay(output: &mut Vec<u8>, mode: &TreeMode, size: Size) {
         } else {
             entry.text.clone()
         };
-        output.extend_from_slice(format!("\x1b[{row};1H\x1b[K").as_bytes());
-        if index == mode.cursor {
-            output.extend_from_slice(b"\x1b[7m");
-        }
-        output.extend_from_slice(text.as_bytes());
-        if index == mode.cursor {
-            output.extend_from_slice(b"\x1b[27m");
-        }
+        output.position(row as u16, 1);
+        output.erase_line();
+        output.style(CellStyle { inverse: index == mode.cursor, ..CellStyle::default() });
+        output.text(&text);
+        output.style(CellStyle::default());
     }
     let footer = if let Some(label) = mode.confirmation_label.as_ref() {
         format!("{label}? (y/n)")
@@ -11501,11 +11554,13 @@ fn render_tree_mode_overlay(output: &mut Vec<u8>, mode: &TreeMode, size: Size) {
         } else {
             footer
         };
-        output.extend_from_slice(format!("\x1b[{rows};1H\x1b[K{footer}").as_bytes());
+        output.position(rows as u16, 1);
+        output.erase_line();
+        output.text(&footer);
     }
 }
 
-fn render_buffer_mode_overlay(output: &mut Vec<u8>, mode: &BufferMode, size: Size) {
+fn render_buffer_mode_overlay(output: &mut SurfaceInput, mode: &BufferMode, size: Size) {
     let footer = mode
         .filter_input
         .as_ref()
@@ -11516,10 +11571,10 @@ fn render_buffer_mode_overlay(output: &mut Vec<u8>, mode: &BufferMode, size: Siz
         .iter()
         .map(|entry| entry.text.clone())
         .collect::<Vec<_>>();
-    render_list_mode_overlay(output, &texts, mode.cursor, footer.as_deref(), size);
+    render_list_mode_overlay(output, &texts, mode.cursor, footer.as_deref(), size, false);
 }
 
-fn render_client_mode_overlay(output: &mut Vec<u8>, mode: &ClientMode, size: Size) {
+fn render_client_mode_overlay(output: &mut SurfaceInput, mode: &ClientMode, size: Size) {
     let footer = mode
         .filter_input
         .as_ref()
@@ -11530,44 +11585,48 @@ fn render_client_mode_overlay(output: &mut Vec<u8>, mode: &ClientMode, size: Siz
         .iter()
         .map(|entry| entry.text.clone())
         .collect::<Vec<_>>();
-    render_list_mode_overlay(output, &texts, mode.cursor, footer.as_deref(), size);
+    render_list_mode_overlay(output, &texts, mode.cursor, footer.as_deref(), size, false);
 }
 
-fn render_panes_mode_overlay(output: &mut Vec<u8>, mode: &PaneDisplayMode, size: Size) {
+fn render_panes_mode_overlay(output: &mut SurfaceInput, mode: &PaneDisplayMode, size: Size) {
     let texts = mode
         .entries
         .iter()
         .map(|entry| entry.text.clone())
         .collect::<Vec<_>>();
-    render_list_mode_overlay(output, &texts, usize::MAX, None, size);
+    render_list_mode_overlay(output, &texts, usize::MAX, None, size, true);
 }
 
 fn render_list_mode_overlay(
-    output: &mut Vec<u8>,
+    output: &mut SurfaceInput,
     texts: &[String],
     cursor: usize,
     footer: Option<&str>,
     size: Size,
+    styled: bool,
 ) {
-    output.extend_from_slice(b"\x1b[?25l");
     let rows = usize::from(size.rows().max(1));
     let cols = usize::from(size.cols().max(1));
     let visible = rows.saturating_sub(1);
     for (index, text) in texts.iter().take(visible).enumerate() {
         let row = index + 1;
-        let text = if format_display_width(text) > cols {
-            take_display_width(text, cols, false)
+        let plain = if styled { strip_status_styles(text) } else { text.clone() };
+        let clipped = format_display_width(&plain) > cols;
+        let text = if clipped {
+            take_display_width(&plain, cols, false)
         } else {
             text.clone()
         };
-        output.extend_from_slice(format!("\x1b[{row};1H\x1b[K").as_bytes());
-        if index == cursor {
-            output.extend_from_slice(b"\x1b[7m");
+        output.position(row as u16, 1);
+        output.erase_line();
+        let style = CellStyle { inverse: index == cursor, ..CellStyle::default() };
+        if styled && !clipped {
+            draw_status_styles(output, &text, style);
+        } else {
+            output.style(style);
+            output.text(&text);
         }
-        output.extend_from_slice(text.as_bytes());
-        if index == cursor {
-            output.extend_from_slice(b"\x1b[27m");
-        }
+        output.style(CellStyle::default());
     }
     if let Some(footer) = footer {
         let footer = if format_display_width(footer) > cols {
@@ -11575,7 +11634,9 @@ fn render_list_mode_overlay(
         } else {
             footer.to_owned()
         };
-        output.extend_from_slice(format!("\x1b[{rows};1H\x1b[K{footer}").as_bytes());
+        output.position(rows as u16, 1);
+        output.erase_line();
+        output.text(&footer);
     }
 }
 
@@ -15572,6 +15633,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stale_attach_frame_claim_preserves_pending_redraw_and_effect() {
+        let mut fixture = RenderBenchmark::new(40, 8, 1);
+        let state = &mut fixture.state;
+        let client_id = fixture.client_id;
+        let generation = state.display_generation;
+        let client = state.clients.get_mut(&client_id).unwrap();
+        client.redraw_requested = true;
+        client.effects.enqueue(Effect::Bell, state.render_revision);
+        let (_, effect_id) = state.record_attach_frame(fixture.session_id, client_id).unwrap();
+        state.mark_render_dirty();
+        let new_size = Size::new(41, 9);
+        state.resize_client(client_id, new_size);
+        let modes = terminal::TerminalModes { mouse: true, ..terminal::TerminalModes::default() };
+        assert_eq!(
+            state.claim_attach_frame(client_id, generation, fixture.size, effect_id, Some(modes)),
+            AttachClaim::Stale,
+        );
+        assert_eq!(
+            state.claim_attach_frame(client_id, state.display_generation, fixture.size, effect_id, Some(modes)),
+            AttachClaim::Stale,
+        );
+        assert!(state.clients[&client_id].redraw_requested);
+        assert!(!state.clients[&client_id].modes.mouse);
+        assert_eq!(
+            state.clients[&client_id].effects.front(state.render_revision).map(|effect| effect.id),
+            effect_id,
+        );
+        assert_eq!(
+            state.claim_attach_frame(client_id, state.display_generation, new_size, effect_id, Some(modes)),
+            AttachClaim::Ready,
+        );
+        assert!(!state.clients[&client_id].redraw_requested);
+        assert!(state.clients[&client_id].modes.mouse);
+    }
+
+    #[test]
+    fn successive_attach_deltas_update_links_chrome_modes_and_size() {
+        let mut fixture = RenderBenchmark::new(40, 8, 2);
+        let state = &mut fixture.state;
+        state.sessions[0].windows[0].panes[0].parser.process(
+            b"\x1b[H\x1b]8;id=a;https://a.test\x07A\x1b]8;;\x07Z",
+        );
+        let mut screen = Parser::new(NonZeroU16::new(8).unwrap(), NonZeroU16::new(40).unwrap(), 0);
+        screen.process(&fixture.render_delta_frame());
+        let links = |screen: &Parser| {
+            screen.screen().row_hyperlinks(0).iter()
+                .map(|(col, link)| (*col, link.to_string())).collect::<Vec<_>>()
+        };
+        assert_eq!(links(&screen), [(0, "id=a;https://a.test".to_owned())]);
+
+        let state = &mut fixture.state;
+        state.last_message = Some("message overlay".to_owned());
+        state.sessions[0].windows[0].panes[0].parser.process(
+            b"\x1b[H\x1b]8;id=b;https://b.test\x07A\x1b]8;;\x07",
+        );
+        let window = &mut state.sessions[0].windows[0];
+        let active = window.active_pane;
+        window.panes.iter_mut().find(|pane| pane.id == active).unwrap()
+            .parser.process(b"\x1b[?1h");
+        state.mark_render_dirty();
+        let delta = fixture.render_delta_frame();
+        assert!(!delta.windows(4).any(|bytes| bytes == b"\x1b[2J"));
+        screen.process(&delta);
+        assert_eq!(links(&screen), [(0, "id=b;https://b.test".to_owned())]);
+        assert!(screen.screen().application_cursor());
+        assert!(screen.screen().rows(0, 40).last().unwrap().starts_with("message overlay"));
+        assert!(fixture.render_delta_frame().is_empty());
+
+        fixture.size = Size::new(44, 9);
+        fixture.state.resize_client(fixture.client_id, fixture.size);
+        fixture.state.last_message = None;
+        fixture.state.mark_render_dirty();
+        screen.set_size(NonZeroU16::new(9).unwrap(), NonZeroU16::new(44).unwrap());
+        let resized = fixture.render_delta_frame();
+        assert!(resized.windows(4).any(|bytes| bytes == b"\x1b[2J"));
+        screen.process(&resized);
+        assert_eq!(links(&screen), [(0, "id=b;https://b.test".to_owned())]);
+        assert!(!screen.screen().contents().contains("message overlay"));
+    }
+
+    #[test]
     fn terminal_path_decodes_osc7_uri_forms_headlessly() {
         assert_eq!(
             terminal_path(b"\x1b]7;file://localhost/tmp/a%20b\x07"),
@@ -16042,7 +16184,7 @@ mod tests {
             .find_pane_mut(left)
             .expect("left render pane")
             .parser
-            .process(b"\x1b[1;42;31mR");
+            .process("\x1b[1;42;31mR界e\u{301}".as_bytes());
         state
             .find_pane_mut(right)
             .expect("right render pane")
@@ -16069,6 +16211,8 @@ mod tests {
             Color::Idx(2)
         );
         assert_eq!(screen.cell(0, 11).expect("right pane cell").contents(), "B");
+        state.display_snapshot(session_id, None).unwrap()
+            .assert_direct_equivalence(Size::new(20, 6));
         let rendered_again = state
             .render_session(session_id, None)
             .expect("render split session again");
@@ -16855,6 +16999,8 @@ mod tests {
                 .expect("retain the source parser between redraws");
             assert_eq!((cached.rows, cached.cols), (pane.rect.rows, pane.rect.cols));
         }
+        state.display_snapshot(session_id, Some(client_id)).unwrap()
+            .assert_direct_equivalence(Size::new(40, 7));
     }
 
     #[test]
@@ -19000,6 +19146,8 @@ bind -r Right next-window
         let thumb = b"\x1b[6;20H\x1b[47m\x1b[30m ";
         assert!(rendered.windows(track.len()).any(|window| window == track));
         assert!(rendered.windows(thumb.len()).any(|window| window == thumb));
+        state.display_snapshot(session_id, None).unwrap()
+            .assert_direct_equivalence(Size::new(20, 6));
     }
 
     #[test]
