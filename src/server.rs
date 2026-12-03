@@ -13400,17 +13400,63 @@ fn format_regex_replace(
     output
 }
 
+fn normalize_strftime_percents(format: &str, mut padding_left: usize) -> Option<String> {
+    let mut normalized = String::new();
+    let mut rest = format;
+    while let Some(percent) = rest.find('%') {
+        normalized.push_str(&rest[..percent]);
+        rest = &rest[percent + 1..];
+
+        let flags_end = rest.bytes().take_while(|byte| b"_-0^#".contains(byte)).count();
+        let (flags, width_and_conversion) = rest.split_at(flags_end);
+        let width_end = width_and_conversion.bytes().take_while(u8::is_ascii_digit).count();
+        let (width, conversion) = width_and_conversion.split_at(width_end);
+        let conversion = conversion.strip_prefix(['E', 'O']).unwrap_or(conversion);
+        let specifier = conversion.chars().next();
+        let consumed = rest.len() - conversion.len() + specifier.map_or(0, char::len_utf8);
+
+        if matches!(specifier, None | Some('%')) {
+            let literal_suffix = if specifier.is_none() { rest } else { "" };
+            let width = if width.is_empty() { 0 } else { width.parse::<usize>().ok()? };
+            let padding = width.saturating_sub(1 + literal_suffix.len());
+            padding_left = padding_left.checked_sub(padding)?;
+            let pad = if flags.bytes().rfind(|byte| b"_-0".contains(byte)) == Some(b'0') {
+                '0'
+            } else {
+                ' '
+            };
+            normalized.extend(std::iter::repeat_n(pad, padding));
+            normalized.push_str("%%");
+            normalized.push_str(literal_suffix);
+        } else {
+            normalized.push('%');
+            normalized.push_str(&rest[..consumed]);
+        }
+        rest = &rest[consumed..];
+    }
+    normalized.push_str(rest);
+    Some(normalized)
+}
+
 fn format_strftime(timestamp: i64, format: &str) -> String {
-    let trailing_percents = format.bytes().rev().take_while(|byte| *byte == b'%').count();
-    let terminated = (trailing_percents % 2 != 0).then(|| format!("{format}%"));
-    let Ok(format) = CString::new(terminated.as_deref().unwrap_or(format)) else {
+    let mut buffer = [0u8; 2048];
+    let normalized;
+    let format = if cfg!(target_env = "musl") && format.contains('%') {
+        let Some(compatible) = normalize_strftime_percents(format, buffer.len() - 1) else {
+            return String::new();
+        };
+        normalized = compatible;
+        normalized.as_str()
+    } else {
+        format
+    };
+    let Ok(format) = CString::new(format) else {
         return String::new();
     };
     let mut broken_down = unsafe { std::mem::zeroed::<libc::tm>() };
     if unsafe { libc::localtime_r(&timestamp, &mut broken_down) }.is_null() {
         return String::new();
     }
-    let mut buffer = [0u8; 2048];
     let length = unsafe {
         libc::strftime(
             buffer.as_mut_ptr().cast(),
