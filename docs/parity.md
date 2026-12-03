@@ -140,7 +140,6 @@ intentional difference.
 | capture in copy mode | `capture-pane` reads the pane's own screen, not the copy-mode viewport | H4 | `src/server.rs` capture | H4 `tests/tmux_unicode_history.rs::capture_pane_ignores_the_copy_mode_viewport_like_the_reference` | differential | pass | none |
 | `new-session -E` | `-E` only skips `update-environment`, which tm lacks, so the pane runs the given command or the default shell; `new-session` prints nothing unless `-P` or `-F` is given | C2 | `src/command.rs` `parse_new_session`; `src/client.rs` | C2 `tests/tmux_core_compat.rs::new_session_e_keeps_the_command_and_the_default_shell_like_the_reference` | differential | pass | none |
 | `pipe-pane` | an exited helper is reaped within 1 s; `#{pane_pipe}` stays `1` until pane output fails to reach the helper, then `0` | L2 | `src/server.rs` `pipe_pane`, `PanePipe` | L2 `tests/tmux_lifecycle.rs::exited_pipe_helper_is_reaped_and_pane_pipe_follows_the_reference` | differential | pass | none |
-| pipe backlog | a stalled helper receives buffered output in order without blocking pane ingest | L2 | `src/server.rs` `PanePipe::send` | `tests/tmux_liveness.rs::nonreading_pipe_pane_does_not_stop_its_producer` | differential | pass | tm closes the affected pipe when an enqueue would exceed 8 MiB per pipe or 64 MiB across the daemon in charged pending writes; unwritten output is discarded and `#{pane_pipe}` becomes `0`. These bounds are separate from the observation journal. tmux 3.8 does not impose these limits. |
 | `send-prefix` | CLI and binding send the configured `prefix` to the target pane (and its synchronized siblings); `-2` is rejected because tm has no `prefix2` | C1 | `src/server.rs` `send_prefix` | C1 `tests/tmux_input.rs::cli_send_prefix_writes_the_configured_prefix_like_the_reference`; C1 `tests/tmux_input.rs::cli_send_prefix_rejects_the_secondary_prefix_it_cannot_send` | differential | pass | tmux accepts `-2` and sends nothing while `prefix2` is `None`; tm rejects it |
 | copy mode | selection, copy, search, and cursor movement | R3 | `src/copy_mode.rs` | R3 `tests/tmux_copy_cells.rs::wide_combining_and_styled_cells_copy_the_logical_text`; R3 `tests/tmux_copy_cells.rs::hyperlink_cells_copy_text_and_preserve_the_link_in_capture`; M1.1b `tests/tmux_option_rows.rs::incremental_search_prompt_differs_from_the_reference` | differential | fail | the incremental search prompt is drawn on the status row as `(search)` and tmux draws `(search down)` on the pane with a result count (TMUX-49) |
 | session lifecycle | create, rename, kill, attach, and detach | L2 | `src/server.rs` sessions | H1 `tests/tmux_histories.rs::topology_histories_match_the_reference`; H2 `tests/tmux_histories.rs::attached_histories_match_the_reference`; M1.1a `tests/tmux_bindings.rs::detach_binding_matches_the_reference`; L2 `tests/tmux_lifecycle.rs::removing_the_last_session_ends_the_server_like_the_reference` | differential | pass | none |
@@ -691,27 +690,3 @@ Recorded 2026-10-30 from commit `05f4737` before the first product slice.
 - `cargo test --test attached_client_pty`: green, 2 s.
 - `make perf`: 28.7 µs (80×24, 1 pane), 32.3 µs (80×24, 2), 76.2 µs (120×40, 4), 327.1 µs (delta, 120×40, 4).
 - Reference probe: `tmux 3.8` from the verified tarball, private `-S` socket, ambient multiplexer variables cleared.
-
-## Pipe-pane lifecycle
-
-The output pipe is a Unix socketpair (the helper reads one end as stdin).
-Closing the server's end does not signal the helper. Any bytes already
-accepted by the socket are still readable before EOF; the helper is reaped
-after it exits, even if it outlives the pipe.
-
-| Event | tmux 3.8 server endpoint | Queued output | Helper |
-| --- | --- | --- | --- |
-| `pipe-pane` close | Closes immediately | Discards bytes not yet written to the socket | Left running |
-| `pipe-pane` replace | Closes old endpoint and opens a new socketpair | Discards old unwritten output; subsequent output goes to the new pipe | Old helper left running; starts a new helper |
-| `kill-pane` | Closes immediately with pane destruction | Discards bytes not yet written to the socket | Left running |
-| `respawn-pane` | Keeps the endpoint if still open; does not reopen a pipe already closed | Keeps the pending bytes, then appends the new pane process's output | Keeps the same helper |
-| Natural pane exit | Keeps endpoint open until pending output is written, then closes it before removing the pane or leaving it dead | Drains in order | Left running, with EOF after the data |
-
-Reference paths: tmux 3.8 `cmd-pipe-pane.c` (`cmd_pipe_pane_exec` and
-`cmd_pipe_pane_write_callback`), `window.c` (`window_pane_destroy` and
-`window_pane_destroy_ready`), `server-fn.c` (`server_kill_pane` and
-`server_destroy_pane`), `spawn.c` (`spawn_pane`), and `server.c`
-(`server_child_signal`). Each row is exercised against the pinned binary by
-the pipe lifecycle tests in `tests/tmux_liveness.rs`. The only deliberate
-lifecycle difference is overflow: tm closes the affected pipe as on explicit
-close, rather than retaining more than its pending-write budget.
