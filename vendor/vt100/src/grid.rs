@@ -31,6 +31,78 @@ pub enum Scrollback {
 }
 
 impl Grid {
+    #[cfg(feature = "std")]
+    pub(crate) fn encode_checkpoint(&self, out: &mut crate::checkpoint::Encoder) -> Option<()> {
+        for value in [
+            self.size.rows(), self.size.cols(), self.pos.row, self.pos.col,
+            self.saved_pos.row, self.saved_pos.col, self.scroll_top, self.scroll_bottom,
+        ] {
+            out.short(value)?;
+        }
+        out.byte(u8::from(self.origin_mode))?;
+        out.byte(u8::from(self.saved_origin_mode))?;
+        out.short(self.rows.len().try_into().ok()?)?;
+        for row in &self.rows {
+            row.encode_checkpoint(out)?;
+        }
+        if let Some(history) = &self.scrollback {
+            out.count(history.capacity)?;
+            out.count(history.offset)?;
+            out.count(history.unbounded_len)?;
+            out.count(history.rows.len())?;
+            for row in &history.rows {
+                row.encode_checkpoint(out)?;
+            }
+        }
+        Some(())
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn decode_checkpoint(
+        input: &mut crate::checkpoint::Decoder<'_>,
+        primary: bool,
+    ) -> Option<Self> {
+        use core::num::NonZeroU16;
+        let size = Size { rows: NonZeroU16::new(input.short()?)?, cols: NonZeroU16::new(input.short()?)? };
+        let pos = Pos { row: input.short()?, col: input.short()? };
+        let saved_pos = Pos { row: input.short()?, col: input.short()? };
+        let scroll_top = input.short()?;
+        let scroll_bottom = input.short()?;
+        let origin_mode = input.flag()?;
+        let saved_origin_mode = input.flag()?;
+        let row_count = input.short()?;
+        if pos.row >= size.rows() || saved_pos.row >= size.rows()
+            || pos.col > size.cols() || saved_pos.col > size.cols()
+            || scroll_top > scroll_bottom || scroll_bottom >= size.rows()
+            || (row_count != size.rows() && (primary || row_count != 0))
+        {
+            return None;
+        }
+        let mut rows = Vec::new();
+        for _ in 0..row_count {
+            rows.push(crate::row::Row::decode_checkpoint(input, Some(size.cols()))?);
+        }
+        let scrollback = if primary {
+            let capacity = input.count()?;
+            let offset = input.count()?;
+            let unbounded_len = input.count()?;
+            let retained = input.count()?;
+            if retained > capacity || retained > unbounded_len || offset > retained
+                || retained > input.rest().len() / 7
+            {
+                return None;
+            }
+            let mut rows = alloc::collections::VecDeque::new();
+            for _ in 0..retained {
+                rows.push_back(crate::row::Row::decode_checkpoint(input, None)?);
+            }
+            Some(ScrollbackState { rows, capacity, offset, unbounded_len })
+        } else {
+            None
+        };
+        Some(Self { size, pos, saved_pos, rows, scroll_top, scroll_bottom, origin_mode, saved_origin_mode, scrollback })
+    }
+
     pub fn new(size: Size, scrollback: Scrollback) -> Self {
         let scrollback = match scrollback {
             Scrollback::Disabled => None,

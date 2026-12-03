@@ -56,4 +56,5 @@ version = "0.2.2"
 
 [dependencies.vte]
 version = "0.15.0"
+path = "../vte"
 default-features = false

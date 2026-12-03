@@ -30,6 +30,31 @@ impl PartialEq<Self> for Cell {
 }
 
 impl Cell {
+    #[cfg(feature = "std")]
+    pub(crate) fn encode_checkpoint(&self, out: &mut crate::checkpoint::Encoder) -> Option<()> {
+        out.byte(self.len)?;
+        out.write(&self.contents[..self.len()])?;
+        out.attrs(self.attrs)
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn decode_checkpoint(input: &mut crate::checkpoint::Decoder<'_>) -> Option<Self> {
+        let len = input.byte()?;
+        let count = usize::from(len & LEN_BITS);
+        let flags = len & !LEN_BITS;
+        if count > CONTENT_BYTES || !matches!(flags, 0 | IS_WIDE | IS_WIDE_CONTINUATION)
+            || (flags == IS_WIDE_CONTINUATION && count != 0)
+            || (flags == IS_WIDE && count == 0)
+        {
+            return None;
+        }
+        let encoded = input.read(count)?;
+        core::str::from_utf8(encoded).ok()?;
+        let mut contents = [0; CONTENT_BYTES];
+        contents[..count].copy_from_slice(encoded);
+        Some(Self { contents, len, attrs: input.attrs()? })
+    }
+
     pub(crate) const DEFAULT: Self = Self::new();
 
     pub(crate) const fn new() -> Self {

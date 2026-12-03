@@ -12,6 +12,8 @@ shared and freed with the last reference. The engine does not open a link
 or emit it from the existing ANSI formatters.
 The patch also exposes indexed retained rows without moving the viewport,
 and stores intact horizontal tab spans alongside links for copy-mode reads.
+The checkpoint patch adds a callback-free parser fork and a checked codec for
+both grids, cells, retained rows and the pinned vte continuation.
 The vendored crate does not include the optional embedded I/O adapter or
 dependencies for unpublished upstream integration tests.
 

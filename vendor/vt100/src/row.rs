@@ -15,6 +15,78 @@ pub struct Row {
 }
 
 impl Row {
+    #[cfg(feature = "std")]
+    pub(crate) fn encode_checkpoint(&self, out: &mut crate::checkpoint::Encoder) -> Option<()> {
+        out.short(self.cols())?;
+        out.byte(u8::from(self.wrapped))?;
+        out.cells(self.cells.len())?;
+        for cell in &self.cells {
+            cell.encode_checkpoint(out)?;
+        }
+        out.short(self.links().len().try_into().ok()?)?;
+        for (col, link) in self.links() {
+            out.short(*col)?;
+            out.string(link)?;
+        }
+        out.short(self.tabs().len().try_into().ok()?)?;
+        for &(start, end) in self.tabs() {
+            out.short(start)?;
+            out.short(end)?;
+        }
+        Some(())
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn decode_checkpoint(
+        input: &mut crate::checkpoint::Decoder<'_>,
+        expected_width: Option<u16>,
+    ) -> Option<Self> {
+        let cols = input.short()?;
+        if expected_width.is_some_and(|width| width != cols) {
+            return None;
+        }
+        let wrapped = input.flag()?;
+        input.cells(usize::from(cols))?;
+        let mut cells = Vec::with_capacity(usize::from(cols));
+        for _ in 0..cols {
+            let cell = crate::Cell::decode_checkpoint(input)?;
+            if cell.is_wide_continuation() != cells.last().is_some_and(crate::Cell::is_wide) {
+                return None;
+            }
+            cells.push(cell);
+        }
+        let link_count = input.short()?;
+        if link_count > cols {
+            return None;
+        }
+        let mut links = Links::default();
+        for _ in 0..link_count {
+            let col = input.short()?;
+            if col >= cols || links.cells.last().is_some_and(|&(prev, _)| prev >= col)
+                || cells[usize::from(col)].is_wide_continuation()
+            {
+                return None;
+            }
+            links.cells.push((col, Arc::new(input.string()?.into())));
+        }
+        let tab_count = input.short()?;
+        if tab_count > cols {
+            return None;
+        }
+        for _ in 0..tab_count {
+            let start = input.short()?;
+            let end = input.short()?;
+            if start >= end || end > cols || links.tabs.last().is_some_and(|&(_, prev)| prev > start)
+                || cells[usize::from(start)..usize::from(end)].iter().any(|cell| !cell.is_default())
+            {
+                return None;
+            }
+            links.tabs.push((start, end));
+        }
+        let links = (!links.cells.is_empty() || !links.tabs.is_empty()).then(|| Box::new(links));
+        Some(Self { cells, wrapped, links })
+    }
+
     pub fn new(cols: u16) -> Self {
         Self {
             cells: vec![crate::Cell::new(); usize::from(cols)],

@@ -6,6 +6,43 @@ pub struct Parser<CB: crate::Callbacks = ()> {
 }
 
 impl Parser {
+    /// Clones both the retained screen and the parser continuation, without callbacks.
+    #[must_use]
+    pub fn fork(&self) -> Self {
+        Self {
+            parser: self.parser.clone(),
+            screen: crate::screen::WrappedScreen {
+                screen: self.screen.screen.clone(),
+                callbacks: (),
+            },
+        }
+    }
+
+    /// Encodes the retained grids and parser continuation in the pinned engine schema.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn encode_checkpoint(&self) -> Option<alloc::vec::Vec<u8>> {
+        let mut output = crate::checkpoint::Encoder::default();
+        self.screen().encode_checkpoint(&mut output)?;
+        let mut bytes = output.finish();
+        self.parser.encode_continuation(&mut bytes).then_some(())?;
+        (bytes.len() <= crate::checkpoint::MAX_BYTES).then_some(bytes)
+    }
+
+    /// Restores a bounded checkpoint for this exact engine schema, without callbacks.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn decode_checkpoint(encoded: &[u8]) -> Option<Self> {
+        let mut input = crate::checkpoint::Decoder::new(encoded)?;
+        let screen = crate::screen::Screen::decode_checkpoint(&mut input)?;
+        let mut remaining = input.rest();
+        let parser = vte::Parser::decode_continuation(&mut remaining)?;
+        remaining.is_empty().then_some(Self {
+            parser,
+            screen: crate::screen::WrappedScreen { screen, callbacks: () },
+        })
+    }
+
     /// The default number of rows used when creating a parser with
     /// [`Parser::default`].
     ///
