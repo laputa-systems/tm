@@ -11,6 +11,7 @@ use vt100::Parser;
 mod checkpoint;
 pub(crate) use checkpoint::TerminalCheckpointV1;
 pub(crate) use checkpoint::CheckpointCut;
+pub(crate) use checkpoint::MAX_BYTES as MAX_CHECKPOINT_BYTES;
 
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
 const MAX_CONTROL_SEQUENCE_BYTES: usize = 4096;
@@ -51,6 +52,52 @@ impl PaneTerminal {
 
     pub(crate) fn feed(&mut self, bytes: &[u8]) {
         self.output_state.process(&mut self.parser, bytes);
+    }
+
+    pub(crate) fn feed_replica(&mut self, bytes: &[u8]) {
+        self.output_state.process_with_effects(&mut self.parser, bytes, false);
+    }
+
+    pub(crate) fn replica_mutation_peak(&self, event: &crate::pane_stream::Event, limit: usize) -> Option<usize> {
+        use crate::pane_stream::Event;
+
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let (rows, cols) = (usize::from(rows.get()), usize::from(cols.get()));
+        let pending = &self.output_state.pending;
+        let fixed = std::mem::size_of::<Self>().checked_add(pending.capacity())?.checked_add(4096)?;
+        let (cols, growth, history, scratch) = match event {
+            Event::Control(TerminalControl::Resize(size)) => {
+                let width = cols.max(usize::from(size.cols()));
+                let height = rows.max(usize::from(size.rows()));
+                let shrink = rows.saturating_sub(usize::from(size.rows()));
+                let scratch = if shrink != 0 {
+                    fixed.checked_add(rows.checked_mul(cols.checked_mul(64)?.checked_add(64)?)?)?
+                } else {
+                    fixed
+                };
+                (width, height.checked_mul(4)?.checked_add(2)?, shrink, scratch)
+            }
+            Event::Control(TerminalControl::Reset) => (cols, rows.checked_add(1)?, 0, fixed),
+            Event::Output(bytes) => {
+                let input = pending.len().checked_add(bytes.len())?;
+                let escapes = pending.iter().chain(bytes).filter(|&&b| b == 0x1b).count();
+                let line_controls = pending.iter().chain(bytes).filter(|&&b| matches!(b, 0x0a..=0x0c | 0x84 | 0x85)).count();
+                let possible_full_grid_scrolls = escapes.checked_add(1)?;
+                let wrapped = input.checked_mul(2)?.div_ceil(cols.saturating_sub(1).max(1));
+                let scrolled = possible_full_grid_scrolls.checked_mul(rows.checked_add(2)?)?
+                    .checked_add(line_controls)?.checked_add(wrapped)?;
+                let history = scrolled.min(screen.primary_scrollback_capacity());
+                let growth = rows.checked_mul(2)?.checked_add(history)?.checked_add(2)?;
+                let scratch = fixed.checked_add(input.checked_mul(16)?)?
+                    .checked_add(cols.checked_add(16)?.checked_mul(rows)?.checked_mul(2)?)?;
+                (cols, growth, history, scratch)
+            }
+            Event::Control(TerminalControl::ClearHistory) | Event::HistoryPolicy(_) | Event::End { .. } => {
+                (cols, 0, 0, fixed)
+            }
+        };
+        self.parser.mutation_peak_bytes(cols, growth, history, scratch, limit)
     }
 
     pub(crate) fn apply_control(&mut self, control: TerminalControl) {
@@ -168,6 +215,10 @@ impl OutputState {
     }
 
     pub(crate) fn process(&mut self, parser: &mut Parser, bytes: &[u8]) {
+        self.process_with_effects(parser, bytes, true);
+    }
+
+    fn process_with_effects(&mut self, parser: &mut Parser, bytes: &[u8], effects: bool) {
         self.pending.extend_from_slice(bytes);
         if self.pending.len() > MAX_PENDING_BYTES {
             let overflow = self.pending.len() - MAX_PENDING_BYTES;
@@ -194,6 +245,7 @@ impl OutputState {
             extended_keys: &mut self.extended_keys,
             query_replies: &mut self.query_replies,
             metadata: &mut self.metadata,
+            effects,
         };
         replay_terminal_bytes(parser, &ready, &mut replay);
     }
@@ -336,6 +388,7 @@ struct ReplayState<'a> {
     extended_keys: &'a mut bool,
     query_replies: &'a mut Vec<u8>,
     metadata: &'a mut TerminalMetadata,
+    effects: bool,
 }
 
 fn replay_terminal_bytes(parser: &mut Parser, bytes: &[u8], state: &mut ReplayState<'_>) {
@@ -345,19 +398,27 @@ fn replay_terminal_bytes(parser: &mut Parser, bytes: &[u8], state: &mut ReplaySt
             && let Some(end) = escape_end(bytes, index)
         {
             let sequence = &bytes[index..end];
-            state.metadata.observe(sequence);
+            if state.effects {
+                state.metadata.observe(sequence);
+            }
             if sequence == b"\x1b[s" {
                 parser.process(b"\x1b7");
             } else if sequence == b"\x1b[u" {
                 parser.process(b"\x1b8");
             } else if sequence == b"\x1b[c" {
-                state.query_replies.extend_from_slice(b"\x1b[?1;2c");
+                if state.effects {
+                    state.query_replies.extend_from_slice(b"\x1b[?1;2c");
+                }
                 parser.process(sequence);
             } else if sequence == b"\x1b[>c" {
-                state.query_replies.extend_from_slice(b"\x1b[>84;0;0c");
+                if state.effects {
+                    state.query_replies.extend_from_slice(b"\x1b[>84;0;0c");
+                }
                 parser.process(sequence);
             } else if sequence.starts_with(b"\x1bP$q") && sequence.ends_with(b"\x1b\\") {
-                state.query_replies.extend_from_slice(b"\x1bP0$r\x1b\\");
+                if state.effects {
+                    state.query_replies.extend_from_slice(b"\x1bP0$r\x1b\\");
+                }
                 parser.process(sequence);
             } else if sequence == b"\x1b#8" {
                 parser.process(&screen_alignment(parser));
@@ -408,7 +469,7 @@ fn replay_terminal_bytes(parser: &mut Parser, bytes: &[u8], state: &mut ReplaySt
                 write_terminal_character(parser, &[character], *state.wrap);
                 *state.last_printed = Some(vec![character]);
             } else {
-                if character == 0x07 {
+                if state.effects && character == 0x07 {
                     *state.audible_bell = true;
                 }
                 parser.process(&[character]);
@@ -859,6 +920,25 @@ impl Drop for RawTerminal {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replica_resize_charges_peak_before_mutation() {
+        use super::{PaneTerminal, Size, TerminalControl};
+        use crate::pane_stream::Event;
+
+        let terminal = PaneTerminal::new(Size::new(40, 6), 10_000);
+        let resize = |cols, rows| Event::Control(TerminalControl::Resize(Size::new(cols, rows)));
+        let ceiling = 63 * 1024 * 1024;
+        let small = resize(120, 40);
+        let peak = terminal.replica_mutation_peak(&small, ceiling).unwrap();
+        assert_eq!(terminal.replica_mutation_peak(&small, peak), Some(peak));
+        assert_eq!(terminal.replica_mutation_peak(&small, peak - 1), None);
+        let huge = resize(4000, 800);
+        assert_eq!(terminal.replica_mutation_peak(&huge, ceiling), None);
+        assert!(terminal.replica_mutation_peak(&huge, usize::MAX).unwrap() >= 4000 * 800 * 32);
+        assert_eq!(terminal.parser.screen().size().0.get(), 6);
+        assert_eq!(terminal.parser.screen().size().1.get(), 40);
+    }
+
     use std::num::NonZeroU16;
 
     use super::*;

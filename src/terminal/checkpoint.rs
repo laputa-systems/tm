@@ -18,12 +18,16 @@ impl TerminalCheckpointV1 {
     }
 
     pub(crate) fn retained_bytes(terminal: &PaneTerminal, limit: usize) -> Option<usize> {
-        let state = &terminal.output_state;
-        let sidecar = std::mem::size_of::<Self>() - std::mem::size_of::<Parser>()
-            + state.pending.capacity()
-            + state.last_printed.as_ref().map_or(0, Vec::capacity);
+        let sidecar = Self::sidecar_bytes(terminal);
         let parser = terminal.parser.retained_bytes(limit.checked_sub(sidecar)?)?;
         Some(sidecar + parser)
+    }
+
+    fn sidecar_bytes(terminal: &PaneTerminal) -> usize {
+        let state = &terminal.output_state;
+        std::mem::size_of::<Self>() - std::mem::size_of::<Parser>()
+            + state.pending.capacity()
+            + state.last_printed.as_ref().map_or(0, Vec::capacity)
     }
 
     pub(crate) fn restore(&self) -> PaneTerminal {
@@ -38,14 +42,13 @@ impl TerminalCheckpointV1 {
         self.terminal.history_floor
     }
 
-    #[cfg(test)]
     pub(crate) fn cut(&self) -> CheckpointCut {
         self.cut
     }
 }
 
 const IDENTITY: &[u8] = b"tm/terminal-checkpoint/1/vt100-0.18.1/vte-0.15.0/schema-1\0";
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct CheckpointCut {
@@ -55,8 +58,8 @@ pub(crate) struct CheckpointCut {
     pub(crate) geometry_epoch: u64,
 }
 
-#[cfg_attr(not(test), allow(dead_code, reason = "checkpoint encode and decode have no wire caller yet"))]
 impl TerminalCheckpointV1 {
+    #[cfg(test)]
     pub(crate) fn encode(&self) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         self.write(&mut |part| {
@@ -100,7 +103,12 @@ impl TerminalCheckpointV1 {
         terminal.parser.write_checkpoint(&mut write)
     }
 
+    #[cfg(test)]
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        Self::decode_bounded(bytes, usize::MAX)
+    }
+
+    pub(crate) fn decode_bounded(bytes: &[u8], limit: usize) -> Option<Self> {
         if bytes.len() > MAX_BYTES {
             return None;
         }
@@ -132,7 +140,8 @@ impl TerminalCheckpointV1 {
         if !last.is_empty() && std::str::from_utf8(last).ok()?.chars().count() != 1 {
             return None;
         }
-        let parser = Parser::decode_checkpoint(input.0)?;
+        let budget = limit.checked_sub(pending.len() + last.len() + std::mem::size_of::<Self>())?;
+        let parser = Parser::decode_checkpoint_bounded(input.0, budget)?;
         let screen = parser.screen();
         let (height, width) = screen.size();
         if screen.scrollback_len() != retained || (rows, cols) != (height.get(), width.get()) {
@@ -182,6 +191,24 @@ mod tests {
         let output = &mut terminal.output_state;
         let metadata = output.take_metadata();
         (output.take_audible_bell(), output.take_query_replies(), metadata.title, metadata.path)
+    }
+
+    #[test]
+    fn replica_feed_and_restore_do_not_produce_terminal_effects() {
+        let mut terminal = PaneTerminal::new(Size::new(80, 24), 100);
+        let bytes = b"visible\x07\x1b]2;private title\x07\x1b]52;c;YQ==\x07\x1b[c";
+        terminal.feed(bytes);
+        let checkpoint = TerminalCheckpointV1::after_effects(&terminal);
+        let mut replica = TerminalCheckpointV1::decode(&checkpoint.encode().unwrap()).unwrap().into_terminal();
+        let (bell, replies, title, _) = drain(&mut terminal);
+        assert!(bell);
+        assert_eq!(replies, b"\x1b[?1;2c");
+        assert_eq!(title.as_deref(), Some("private title"));
+        assert_eq!(drain(&mut replica), (false, Vec::new(), None, None));
+        replica.feed_replica(bytes);
+        terminal.feed(bytes);
+        assert_eq!(drain(&mut replica), (false, Vec::new(), None, None));
+        assert_eq!(replica.parser.screen().contents(), terminal.parser.screen().contents());
     }
 
     #[test]

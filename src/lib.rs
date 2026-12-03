@@ -9,6 +9,8 @@ mod config;
 mod copy_mode;
 mod model;
 mod options;
+#[doc(hidden)]
+pub mod observation;
 mod pane_stream;
 mod protocol;
 mod pty;

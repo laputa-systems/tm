@@ -47,6 +47,7 @@ use crate::pane_stream::{Admission, Refusal, Snapshot, Subscription};
 use crate::terminal;
 
 mod render;
+mod observe;
 
 use render::{AttachEncoder, DisplayModes, DisplaySnapshot, Effect, Effects, PendingFrame, SurfaceInput};
 #[cfg(test)]
@@ -666,6 +667,10 @@ fn handle_connection(
     };
     drop(pending);
     if stream.set_read_timeout(None).is_err() || stream.set_write_timeout(None).is_err() {
+        return;
+    }
+    if let Request::ObservePaneV1(request) = request {
+        observe::serve(stream, &shared, &gate, request);
         return;
     }
     if gate.is_closing() {
@@ -9891,7 +9896,6 @@ impl ServerState {
             .find(|pane| pane.id == pane_id)
     }
 
-    #[cfg_attr(not(test), allow(dead_code, reason = "internal bootstrap has no wire caller yet"))]
     fn observe_snapshot(&self, pane_id: u64) -> Result<(Subscription, Snapshot), Refusal> {
         let pane = self.find_pane(pane_id).ok_or(Refusal::Ended)?;
         if pane.dead {
@@ -11962,7 +11966,7 @@ fn execute_request_inner(
             }
             Ok(String::new())
         }
-        Request::Attach { .. } => Err("attach request was handled separately".to_owned()),
+        Request::Attach { .. } | Request::ObservePaneV1(_) => Err("stream request was handled separately".to_owned()),
     }
 }
 

@@ -97,6 +97,11 @@ pub struct Screen {
 
 impl Screen {
     #[cfg(feature = "std")]
+    pub(crate) fn history_growth_bytes(&self, rows: usize) -> Option<usize> {
+        self.grid.history_growth_bytes(rows)
+    }
+
+    #[cfg(feature = "std")]
     pub(crate) fn charge_retained(&self, budget: &mut crate::checkpoint::RetainedBudget) -> Option<()> {
         self.grid.charge_retained(budget)?;
         self.alternate_grid.charge_retained(budget)?;
@@ -163,7 +168,7 @@ impl Screen {
         };
         let last = u32::from_le_bytes(input.read(4)?.try_into().ok()?);
         let last_char = if last == u32::MAX { None } else { Some(char::from_u32(last)?) };
-        let hyperlink = if input.flag()? { Some(Arc::new(input.string()?.into())) } else { None };
+        let hyperlink = if input.flag()? { Some(input.link()?) } else { None };
         Some(Self {
             grid, alternate_grid, attrs, saved_attrs, modes, mouse_protocol_mode,
             mouse_protocol_encoding, cursor_style, last_char, hyperlink,
@@ -290,6 +295,12 @@ impl Screen {
         self.grid().scrollback_capacity()
     }
 
+    /// Returns primary scrollback capacity even while the alternate screen is active.
+    #[must_use]
+    pub fn primary_scrollback_capacity(&self) -> usize {
+        self.grid.scrollback_capacity()
+    }
+
     /// Scrolls to the given position in the scrollback.
     ///
     /// This position indicates the offset from the top of the screen, and
@@ -357,6 +368,15 @@ impl Screen {
         width: u16,
     ) -> impl Iterator<Item = String> + '_ {
         self.grid().visible_rows().map(move |row| {
+            let mut contents = String::new();
+            row.write_contents(&mut contents, start, width, false);
+            contents
+        })
+    }
+
+    /// Reads a viewport without changing the canonical scrollback offset or growing old rows.
+    pub fn viewport_rows(&self, offset: usize, start: u16, width: u16) -> impl Iterator<Item = String> + '_ {
+        self.grid().viewport_rows(offset).map(move |row| {
             let mut contents = String::new();
             row.write_contents(&mut contents, start, width, false);
             contents

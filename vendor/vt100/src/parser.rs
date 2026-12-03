@@ -11,10 +11,27 @@ impl Parser {
     #[must_use]
     pub fn retained_bytes(&self, limit: usize) -> Option<usize> {
         let mut budget = crate::checkpoint::RetainedBudget::new(limit);
+        self.charge_retained(&mut budget)?;
+        Some(limit - budget.remaining())
+    }
+
+    /// Charges retained state and conservative row and parser growth before mutation.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn mutation_peak_bytes(&self, cols: usize, rows: usize, history: usize, scratch: usize, limit: usize) -> Option<usize> {
+        let mut budget = crate::checkpoint::RetainedBudget::new(limit);
+        budget.charge(scratch)?;
+        budget.charge(self.screen().history_growth_bytes(history)?)?;
+        budget.charge(crate::row::Row::max_backing_bytes(cols)?.checked_mul(rows)?)?;
+        self.charge_retained(&mut budget)?;
+        Some(limit - budget.remaining())
+    }
+
+    #[cfg(feature = "std")]
+    fn charge_retained(&self, budget: &mut crate::checkpoint::RetainedBudget) -> Option<()> {
         budget.charge(core::mem::size_of::<Self>())?;
         budget.charge(self.parser.continuation_capacity())?;
-        self.screen().charge_retained(&mut budget)?;
-        Some(limit - budget.remaining())
+        self.screen().charge_retained(budget)
     }
 
     /// Clones both the retained screen and the parser continuation, without callbacks.
@@ -53,8 +70,17 @@ impl Parser {
     #[cfg(feature = "std")]
     #[must_use]
     pub fn decode_checkpoint(encoded: &[u8]) -> Option<Self> {
-        let mut input = crate::checkpoint::Decoder::new(encoded)?;
+        Self::decode_checkpoint_bounded(encoded, usize::MAX)
+    }
+
+    /// Restores a checkpoint while charging decoded allocations before constructing them.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn decode_checkpoint_bounded(encoded: &[u8], limit: usize) -> Option<Self> {
+        let mut input = crate::checkpoint::Decoder::new(encoded, limit)?;
+        input.charge(core::mem::size_of::<Self>())?;
         let screen = crate::screen::Screen::decode_checkpoint(&mut input)?;
+        input.charge(input.rest().len())?;
         let mut remaining = input.rest();
         let parser = vte::Parser::decode_continuation(&mut remaining)?;
         remaining.is_empty().then_some(Self {

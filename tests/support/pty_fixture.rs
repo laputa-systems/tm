@@ -39,6 +39,16 @@ fn main() -> io::Result<()> {
         }
         match input.as_slice() {
             b"input" => emit(b"INPUT_ACK\r\n")?,
+            b"stream-query" => stream_query()?,
+            b"stream-flood" => {
+                let mut line = [b'x'; 80];
+                line[78..].copy_from_slice(b"\r\n");
+                let block = line.repeat(256);
+                for _ in 0..128 {
+                    emit(&block)?;
+                }
+                emit(b"STREAM_FLOOD_DONE\r\n")?;
+            }
             b"begin-resize" => {
                 RESIZED.store(false, Ordering::Release);
                 emit(b"RESIZE_WAIT\r\n")?;
@@ -162,6 +172,39 @@ fn emit(bytes: &[u8]) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     stdout.write_all(bytes)?;
     stdout.flush()
+}
+
+fn stream_query() -> io::Result<()> {
+    enable_raw_input()?;
+    emit(b"\x07\x1b]52;c;YQ==\x07\x1b[c")?;
+    let mut replies = Vec::new();
+    loop {
+        let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        let timeout = if replies.ends_with(b"c") { 200 } else { 2_000 };
+        // SAFETY: fd refers to the fixture's PTY and fd is a live pollfd.
+        let available = unsafe { libc::poll(&mut fd, 1, timeout) };
+        if available < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(io::Error::last_os_error());
+        }
+        if available == 0 {
+            break;
+        }
+        let mut buf = [0; 64];
+        // SAFETY: buf has room for the number of bytes requested on fd 0.
+        let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        replies.extend_from_slice(&buf[..n as usize]);
+        if replies.len() > 64 {
+            break;
+        }
+    }
+    let count = replies.as_chunks::<7>().0.iter().filter(|&reply| reply == b"\x1b[?1;2c").count();
+    emit(format!("STREAM_REPLY:{count}:{}\r\n", replies.len()).as_bytes())
 }
 
 /// Match the sequence used by terminal applications such as `e`: the
