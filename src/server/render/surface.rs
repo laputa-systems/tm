@@ -26,7 +26,7 @@ enum Command {
     Position(u16, u16),
     Erase(CellStyle),
     Text(Range<usize>, CellStyle),
-    Cells(usize),
+    Cells { stored: usize, width: usize },
 }
 
 impl SurfaceInput {
@@ -66,17 +66,29 @@ impl SurfaceInput {
         &mut self,
         row: impl Iterator<Item = (Option<&'a vt100::Cell>, bool, Option<&'a Arc<String>>)>,
     ) {
-        let start = self.cells.len();
-        self.cells.extend(row.map(|(cell, inverse, link)| match cell {
-            Some(cell) => Cell::Pane(cell.clone(), inverse, link.cloned()),
-            None => Cell::Drawn(DrawnCell {
-                style: CellStyle { inverse, ..CellStyle::default() },
-                ..DrawnCell::default()
-            }),
-        }));
-        let end = self.cells.len();
-        if start != end {
-            self.layer().commands.push(Command::Cells(end - start));
+        let mut stored = 0;
+        let mut width = 0;
+        for (cell, inverse, link) in row {
+            let cell = match cell {
+                Some(cell) if !cell.is_default() || link.is_some() => {
+                    Cell::Pane(cell.clone(), inverse, link.cloned())
+                }
+                _ if inverse => Cell::Drawn(DrawnCell {
+                    style: CellStyle { inverse, ..CellStyle::default() },
+                    ..DrawnCell::default()
+                }),
+                _ => {
+                    width += 1;
+                    continue;
+                }
+            };
+            self.cells.resize_with(self.cells.len() + width - stored, Cell::default);
+            self.cells.push(cell);
+            stored = width + 1;
+            width += 1;
+        }
+        if width != 0 {
+            self.layer().commands.push(Command::Cells { stored, width });
         }
     }
 
@@ -149,9 +161,7 @@ impl Cell {
 
     fn is_empty(&self) -> bool {
         match self {
-            Self::Pane(cell, inverse, _) => !*inverse
-                && !cell.has_contents()
-                && CellStyle::from_cell(cell) == CellStyle::default(),
+            Self::Pane(cell, inverse, link) => !*inverse && link.is_none() && cell.is_default(),
             Self::Drawn(cell) => *cell == DrawnCell::default(),
             Self::Continuation => false,
         }
@@ -205,6 +215,7 @@ impl DrawnCell {
 pub(super) struct ComposedFrame {
     size: Size,
     cells: Vec<Cell>,
+    row_ends: Vec<usize>,
     cursor: DisplayCursor,
     chrome: Option<Layer>,
 }
@@ -215,11 +226,11 @@ impl SurfaceInput {
         let rows = usize::from(size.rows());
         let mut surface = ComposedFrame {
             size,
-            cells: Vec::with_capacity(rows * cols),
+            cells: vec![Cell::default(); rows * cols],
+            row_ends: Vec::with_capacity(rows),
             cursor: cursor.clamp(size),
             chrome: self.chrome,
         };
-        surface.cells.resize_with(rows * cols, Cell::default);
         let mut pane_cells = self.cells.into_iter();
         let (mut row, mut col) = (0, 0);
         let chrome = surface.chrome.take();
@@ -264,24 +275,27 @@ impl SurfaceInput {
                             }
                         }
                     }
-                    Command::Cells(len) => {
-                        let cells = &pane_cells.as_slice()[..len];
-                        if col + len <= cols
-                            && !cells[len - 1].wide()
-                            && !cells[0].continuation()
+                    Command::Cells { stored, width } => {
+                        let cells = &pane_cells.as_slice()[..stored];
+                        if col + width <= cols
+                            && cells.last().is_none_or(|cell| !cell.wide())
+                            && cells.first().is_none_or(|cell| !cell.continuation())
                         {
                             let start = row * cols + col;
                             surface.clear_pair_at(row, col);
-                            surface.clear_pair_at(row, col + len - 1);
-                            for (target, source) in surface.cells[start..start + len]
-                                .iter_mut().zip(pane_cells.by_ref().take(len))
+                            surface.clear_pair_at(row, col + width - 1);
+                            for (target, source) in surface.cells[start..start + stored]
+                                .iter_mut().zip(pane_cells.by_ref().take(stored))
                             {
                                 *target = source;
                             }
-                            col += len;
+                            surface.cells[start + stored..start + width].fill(Cell::default());
+                            col += width;
                             continue;
                         }
-                        for cell in pane_cells.by_ref().take(len) {
+                        for cell in pane_cells.by_ref().take(stored)
+                            .chain(std::iter::repeat_with(Cell::default).take(width - stored))
+                        {
                             if !cell.continuation() {
                                 surface.put(&mut row, &mut col, cell);
                             }
@@ -291,12 +305,40 @@ impl SurfaceInput {
             }
         }
         surface.chrome = chrome;
+        drop(pane_cells);
+        surface.trim_rows();
         surface
     }
 }
 
 
 impl ComposedFrame {
+    fn trim_rows(&mut self) {
+        let cols = usize::from(self.size.cols());
+        let mut write = 0;
+        for row in 0..usize::from(self.size.rows()) {
+            let start = row * cols;
+            let cells = &self.cells[start..start + cols];
+            let len = cells.iter().rposition(|cell| !cell.is_empty()).map_or(0, |col| col + 1);
+            if write != start {
+                for col in 0..len {
+                    self.cells.swap(write + col, start + col);
+                }
+            }
+            write += len;
+            self.row_ends.push(write);
+        }
+        self.cells.truncate(write);
+        if write <= self.cells.capacity() / 2 {
+            self.cells.shrink_to_fit();
+        }
+    }
+
+    fn row(&self, row: usize) -> &[Cell] {
+        let start = if row == 0 { 0 } else { self.row_ends[row - 1] };
+        &self.cells[start..self.row_ends[row]]
+    }
+
     pub(super) fn same_chrome(&self, other: &Self) -> bool {
         self.chrome == other.chrome
     }
@@ -343,11 +385,11 @@ impl ComposedFrame {
     }
 
     pub(super) fn encode(&self, previous: Option<&Self>, output: &mut Vec<u8>) {
-        let cols = usize::from(self.size.cols());
         let mut changed = false;
-        for (row, cells) in self.cells.chunks_exact(cols).enumerate() {
+        for row in 0..self.row_ends.len() {
+            let cells = self.row(row);
             if let Some(previous) = previous
-                && previous.cells[row * cols..(row + 1) * cols] == *cells
+                && previous.row(row) == cells
             {
                 continue;
             }
@@ -358,8 +400,7 @@ impl ComposedFrame {
             let _ = write!(output, "\x1b[{};1H", row + 1);
             let mut style = CellStyle::default();
             let mut hyperlink = None;
-            let end = cells.iter().rposition(|cell| !cell.is_empty()).map_or(0, |col| col + 1);
-            for cell in &cells[..end] {
+            for cell in cells {
                 if cell.continuation() {
                     continue;
                 }
