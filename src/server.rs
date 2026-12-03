@@ -10,7 +10,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -1087,6 +1087,7 @@ struct ServerState {
     socket_path: Option<PathBuf>,
     pane_pipes: HashMap<u64, PanePipe>,
     pipe_bytes: std::sync::OnceLock<Arc<AtomicUsize>>,
+    pipe_reaper: Option<std::sync::mpsc::Sender<Child>>,
     #[cfg_attr(not(test), allow(dead_code, reason = "internal bootstrap has no wire caller yet"))]
     observation: std::sync::OnceLock<Admission>,
     clients: HashMap<u64, AttachedClient>,
@@ -1298,25 +1299,15 @@ const PIPE_PANE_LIMIT: usize = 8 * 1024 * 1024;
 const PIPE_DAEMON_LIMIT: usize = 64 * 1024 * 1024;
 
 struct PanePipe {
-    sender: Option<std::sync::mpsc::Sender<PipePayload>>,
-    open: Arc<AtomicBool>,
+    sender: std::sync::mpsc::Sender<PipePayload>,
+    pending_exit: bool,
     writer: UnixStream,
     pending: Arc<AtomicUsize>,
     total: Arc<AtomicUsize>,
 }
 
 impl PanePipe {
-    fn is_open(&self) -> bool {
-        self.open.load(std::sync::atomic::Ordering::Acquire)
-    }
-
     fn send(&self, bytes: &[u8]) -> bool {
-        let Some(sender) = &self.sender else {
-            return false;
-        };
-        if !self.is_open() {
-            return false;
-        }
         let charge = bytes.len() + 2 * size_of::<PipePayload>();
         let Some(pane) = PipeReservation::take(&self.pending, charge, PIPE_PANE_LIMIT) else {
             return false;
@@ -1324,7 +1315,7 @@ impl PanePipe {
         let Some(daemon) = PipeReservation::take(&self.total, charge, PIPE_DAEMON_LIMIT) else {
             return false;
         };
-        sender.send(PipePayload { bytes: bytes.into(), _reservations: [pane, daemon] }).is_ok()
+        self.sender.send(PipePayload { bytes: bytes.into(), _reservations: [pane, daemon] }).is_ok()
     }
 }
 
@@ -1337,6 +1328,27 @@ impl Drop for PanePipe {
 struct PipePayload {
     bytes: Box<[u8]>,
     _reservations: [PipeReservation; 2],
+}
+
+fn spawn_pipe_reaper() -> io::Result<std::sync::mpsc::Sender<Child>> {
+    let (sender, receiver) = std::sync::mpsc::channel::<Child>();
+    thread::Builder::new().name("tm-pipe-reaper".to_owned()).spawn(move || {
+        let mut children = Vec::<Child>::new();
+        loop {
+            if children.is_empty() {
+                let Ok(child) = receiver.recv() else { break };
+                children.push(child);
+            } else {
+                match receiver.recv_timeout(Duration::from_millis(100)) {
+                    Ok(child) => children.push(child),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            children.retain_mut(|child| child.try_wait().ok() == Some(None));
+        }
+    })?;
+    Ok(sender)
 }
 
 struct PipeReservation {
@@ -1929,6 +1941,7 @@ impl ServerState {
             socket_path: None,
             pane_pipes: HashMap::new(),
             pipe_bytes: std::sync::OnceLock::new(),
+            pipe_reaper: None,
             observation: std::sync::OnceLock::new(),
             clients: HashMap::new(),
             next_client_id: 0,
@@ -6393,7 +6406,7 @@ impl ServerState {
             pane,
             marked: self.marked_pane == Some(pane.id),
             marked_set: self.marked_pane.is_some(),
-            piped: self.pane_pipes.get(&pane.id).is_some_and(PanePipe::is_open),
+            piped: self.pane_pipes.contains_key(&pane.id),
             mode: pane.copy_mode.as_ref(),
             linked_sessions: self.window_link_count(window.id),
             attached: self
@@ -7279,13 +7292,12 @@ impl ServerState {
         toggle: bool,
     ) -> CommandResult {
         let (session_index, window_index, pane_id) = self.resolve_pane_target(target)?;
-        if self.find_pane_mut(pane_id).is_some_and(|pane| pane.dead) {
+        if self.find_pane_mut(pane_id).is_some_and(|pane| pane.dead)
+            || self.pane_pipes.get(&pane_id).is_some_and(|pipe| pipe.pending_exit)
+        {
             return Err("target pane has exited".to_owned());
         }
-        let had_pipe = self
-            .pane_pipes
-            .remove(&pane_id)
-            .is_some_and(|pipe| pipe.is_open());
+        let had_pipe = self.pane_pipes.remove(&pane_id).is_some();
         let Some(command) = command.filter(|command| !command.is_empty()) else {
             return Ok(String::new());
         };
@@ -7293,9 +7305,13 @@ impl ServerState {
             return Ok(String::new());
         }
         let command = self.render_pane(session_index, window_index, pane_id, command)?;
+        if self.pipe_reaper.is_none() {
+            self.pipe_reaper = Some(spawn_pipe_reaper().map_err(|error| format!("pipe-pane: {error}"))?);
+        }
+        let reaper = self.pipe_reaper.as_ref().expect("pipe reaper started");
         let (writer, input) = UnixStream::pair().map_err(|error| format!("pipe-pane: {error}"))?;
         let mut stdin = writer.try_clone().map_err(|error| format!("pipe-pane: {error}"))?;
-        let mut child = Command::new("/bin/sh")
+        let child = Command::new("/bin/sh")
             .arg("-c")
             .arg(&command)
             .env_clear()
@@ -7303,12 +7319,9 @@ impl ServerState {
             .stdin(Stdio::from(OwnedFd::from(input)))
             .spawn()
             .map_err(|error| format!("pipe-pane: {error}"))?;
-        thread::Builder::new()
-            .name(format!("tm-pipe-reap-{pane_id}"))
-            .spawn(move || { let _ = child.wait(); })
-            .map_err(|error| format!("pipe-pane: {error}"))?;
-        let open = Arc::new(AtomicBool::new(true));
-        let writer_open = Arc::clone(&open);
+        reaper.send(child).expect("pipe reaper lives for the daemon");
+        let pending = Arc::new(AtomicUsize::new(0));
+        let writer_pending = Arc::clone(&pending);
         let writer_state = Arc::downgrade(shared);
         let (sender, receiver) = std::sync::mpsc::channel::<PipePayload>();
         thread::Builder::new()
@@ -7318,28 +7331,55 @@ impl ServerState {
                     if stdin.write_all(&payload.bytes).is_err() {
                         break;
                     }
+                    drop(payload);
+                    if writer_pending.load(Ordering::Acquire) == 0
+                        && let Some(state) = writer_state.upgrade()
+                        && let Ok(mut state) = state.lock()
+                        && state.pane_pipes.get(&pane_id).is_some_and(|pipe| {
+                            Arc::ptr_eq(&pipe.pending, &writer_pending) && pipe.pending_exit
+                                && pipe.pending.load(Ordering::Acquire) == 0
+                        })
+                    {
+                        state.finish_pipe(pane_id);
+                        return;
+                    }
                 }
                 drop(receiver);
-                writer_open.store(false, std::sync::atomic::Ordering::Release);
-                let _ = stdin.shutdown(Shutdown::Write);
                 if let Some(state) = writer_state.upgrade()
                     && let Ok(mut state) = state.lock()
-                    && state.pane_pipes.get(&pane_id).is_some_and(|pipe| {
-                        pipe.sender.is_none() && Arc::ptr_eq(&pipe.open, &writer_open)
-                    })
+                    && state.pane_pipes.get(&pane_id).is_some_and(|pipe| Arc::ptr_eq(&pipe.pending, &writer_pending))
                 {
-                    state.pane_pipes.remove(&pane_id);
+                    state.finish_pipe(pane_id);
                 }
             })
             .map_err(|error| format!("pipe-pane: {error}"))?;
         self.pane_pipes.insert(pane_id, PanePipe {
-            sender: Some(sender),
-            open,
+            sender,
+            pending_exit: false,
             writer,
-            pending: Arc::new(AtomicUsize::new(0)),
+            pending,
             total: Arc::clone(self.pipe_bytes.get_or_init(Arc::default)),
         });
         Ok(String::new())
+    }
+
+    fn finish_pipe(&mut self, pane_id: u64) {
+        if self.pane_pipes.remove(&pane_id).is_some_and(|pipe| pipe.pending_exit) {
+            self.finish_pane_exit(&HashSet::from([pane_id]));
+            self.mark_render_dirty();
+        }
+    }
+
+    fn finish_pane_exit(&mut self, pane_ids: &HashSet<u64>) {
+        if self.remain_on_exit {
+            for pane in self.sessions.iter_mut().flat_map(|session| &mut session.windows)
+                .flat_map(|window| &mut window.panes).filter(|pane| pane_ids.contains(&pane.id))
+            {
+                pane.dead = true;
+            }
+        } else {
+            self.remove_exited_panes(pane_ids);
+        }
     }
 
     fn remove_exited_panes(&mut self, pane_ids: &HashSet<u64>) {
@@ -8996,7 +9036,12 @@ impl ServerState {
                 old.pty.kill();
             }
             for old in &replaced {
-                self.pane_pipes.remove(&old.id);
+                if old.id != pane_id {
+                    self.pane_pipes.remove(&old.id);
+                }
+            }
+            if let Some(pipe) = self.pane_pipes.get_mut(&pane_id) {
+                pipe.pending_exit = false;
             }
             let window = &mut self.sessions[session_index].windows[window_index];
             window.layout = crate::model::Layout::Leaf(pane_id);
@@ -9029,7 +9074,9 @@ impl ServerState {
             Some(pty.reader().map_err(|error| error.to_string())?)
         };
         let pid = pty.pid();
-        self.pane_pipes.remove(&pane_id);
+        if let Some(pipe) = self.pane_pipes.get_mut(&pane_id) {
+            pipe.pending_exit = false;
+        }
         let pane = self.sessions[session_index].windows[window_index]
             .panes
             .iter_mut()
@@ -12185,7 +12232,7 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
                 }
             };
             if let Ok(mut state) = shared.lock() {
-                let exited = state
+                let mut exited = state
                     .sessions
                     .iter()
                     .flat_map(|session| &session.windows)
@@ -12196,25 +12243,18 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
                         pane.id
                     })
                     .collect::<HashSet<_>>();
-                for id in &exited {
-                    if drained && let Some(pipe) = state.pane_pipes.get_mut(id) && pipe.is_open() {
-                        drop(pipe.sender.take());
-                    } else {
-                        state.pane_pipes.remove(id);
-                    }
-                }
-                if state.remain_on_exit {
-                    for pane in state
-                        .sessions
-                        .iter_mut()
-                        .flat_map(|session| &mut session.windows)
-                        .flat_map(|window| &mut window.panes)
-                        .filter(|pane| exited.contains(&pane.id))
+                exited.retain(|id| {
+                    if drained && let Some(pipe) = state.pane_pipes.get_mut(id)
+                        && pipe.pending.load(Ordering::Acquire) != 0
                     {
-                        pane.dead = true;
+                        pipe.pending_exit = true;
+                        return false;
                     }
-                } else {
-                    state.remove_exited_panes(&exited);
+                    state.pane_pipes.remove(id);
+                    true
+                });
+                if !exited.is_empty() {
+                    state.finish_pane_exit(&exited);
                 }
                 state.mark_render_dirty();
             }
