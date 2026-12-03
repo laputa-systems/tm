@@ -821,6 +821,20 @@ fn frozen_copy_source_does_not_hide_text_behind_trailing_empty_rows() {
     assert_eq!(copy.parser.screen().contents(), "visible");
 }
 
+#[cfg(test)]
+#[test]
+fn frozen_copy_source_preserves_spacing_of_a_tab_split_by_wrap() {
+    let mut source = PaneTerminal::new(Size::new(18, 2), 16);
+    source.feed(b"abc\tdef");
+    let copy = CopySource::new(&source, Size::new(5, 3));
+    let screen = copy.parser.screen();
+    assert!(screen.retained_row(0).unwrap().wrapped);
+    let first = screen.retained_row_copy_text(0).unwrap();
+    let second = screen.retained_row_copy_text(1).unwrap();
+    assert_eq!(format!("{first}{second}"), "abc     de");
+}
+
+#[cfg(test)]
 pub(crate) struct Window {
     pub id: u64,
     pub index: u32,

@@ -324,12 +324,20 @@ impl Grid {
             let tab_end = source.tabs().last().map_or(0, |&(_, end)| usize::from(end));
             let end = content_end.max(tab_end).max(usize::from(source_cursor.unwrap_or(0)).min(cells.len()));
             let mut start = 0;
+            let mut expanded_tab_end = 0;
             while start < end {
                 let tab = tabs.next_if(|&&(left, _)| usize::from(left) == start);
                 let cell = &cells[start];
                 let is_wide = cell.is_wide() && cells.get(start + 1).is_some_and(crate::Cell::is_wide_continuation);
                 let span = tab.map_or(if is_wide { 2 } else { 1 }, |&(left, right)| right - left);
-                let preserve_tab = tab.is_some() && span <= width - col;
+                let preserve_tab = tab.is_some()
+                    && span <= width - col
+                    && crate::row::tab_reaches_standard_stop(col, col + span);
+                if let Some(&(_, end)) = tab
+                    && !preserve_tab
+                {
+                    expanded_tab_end = usize::from(end);
+                }
                 let consumed = if tab.is_none() || preserve_tab { span } else { 1 };
                 let placed = if is_wide && width == 1 { 1 } else { consumed };
                 if placed > width - col {
@@ -342,6 +350,8 @@ impl Grid {
                 }
                 if preserve_tab {
                     row.tab(col, col + placed);
+                } else if start < expanded_tab_end {
+                    row.get_mut(col).unwrap().set(' ', *cell.attrs());
                 } else {
                     *row.get_mut(col).unwrap() = cell.clone();
                     row.set_hyperlink(col, source.hyperlink(start as u16).cloned());
