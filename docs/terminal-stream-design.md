@@ -57,7 +57,7 @@ Research date: 2026-12-02. Repository baseline inspected:
   Free and self-hostable do not establish an open-source license. Public
   libghostty is a separate project. No Rex code was inspected or copied.
 
-Relevant tm implementation at the inspected revision:
+Relevant tm implementation at the pre-TS1 design revision:
 
 | Path / symbol | Current constraint |
 | --- | --- |

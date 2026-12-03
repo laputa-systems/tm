@@ -429,15 +429,6 @@ suites do not cover.
 - **Fix with:** reference-parity
 - **Effort:** S
 
-### TMUX-68 · P4 · The benchmark compiles the crate a second time and its scaffolding ships
-
-- **Area:** Dead code
-- **Where:** `benches/tm_performance.rs:1-25`, `src/main.rs:3-16`, `src/server.rs:889-992`, `src/server.rs:775-815`
-- **Problem:** With no lib target, the bench includes every source file by path under `allow(dead_code, unused_imports)`, and `RenderBenchmark` is compiled into the release binary. Its delta path re-implements the attach loop without the full-frame guard for OSC, DCS and BEL or the sync bracketing, so the documented delta medians describe a different code path.
-- **Recommendation:** Split `lib.rs` from `main.rs`, gate the fixture behind a feature, and extract one frame-to-wire function that both the attach loop and the benchmark call.
-- **Fix with:** api-surface-and-module-boundaries
-- **Effort:** M
-
 ### TMUX-69 · P4 · NewSession.detached is unused by the server
 
 - **Area:** Dead code
