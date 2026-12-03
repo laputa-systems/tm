@@ -10,6 +10,7 @@ use vt100::Parser;
 
 mod checkpoint;
 pub(crate) use checkpoint::TerminalCheckpointV1;
+pub(crate) use checkpoint::CheckpointCut;
 
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
 const MAX_CONTROL_SEQUENCE_BYTES: usize = 4096;
@@ -20,6 +21,7 @@ pub(crate) struct PaneTerminal {
     pub(crate) history_floor: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TerminalControl {
     Resize(Size),
     Reset,

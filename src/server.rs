@@ -43,6 +43,7 @@ use crate::options::{
     option_value_from_text, table_for_flags, table_for_name,
 };
 use crate::pty::Pty;
+use crate::pane_stream::{Admission, Refusal, Snapshot, Subscription};
 use crate::terminal;
 
 mod render;
@@ -1085,6 +1086,8 @@ struct ServerState {
     environment: HashMap<String, Option<String>>,
     socket_path: Option<PathBuf>,
     pane_pipes: HashMap<u64, PanePipe>,
+    #[cfg_attr(not(test), allow(dead_code, reason = "internal bootstrap has no wire caller yet"))]
+    observation: Admission,
     clients: HashMap<u64, AttachedClient>,
     next_client_id: u64,
     remain_on_exit: bool,
@@ -1293,6 +1296,7 @@ struct Buffer {
 struct PanePipe {
     sender: std::sync::mpsc::SyncSender<Vec<u8>>,
     open: Arc<AtomicBool>,
+    helper: Arc<PipeHelper>,
 }
 
 impl PanePipe {
@@ -1910,6 +1914,7 @@ impl ServerState {
                 .collect(),
             socket_path: None,
             pane_pipes: HashMap::new(),
+            observation: Admission::default(),
             clients: HashMap::new(),
             next_client_id: 0,
             remain_on_exit: false,
@@ -2464,7 +2469,7 @@ impl ServerState {
         pane.terminal = terminal::PaneTerminal::new(size, self.history_limit);
         pane.current_path = None;
         pane.start_path = start_path;
-        spawn_reader(Arc::clone(shared), pane_id, pid, reader);
+        spawn_reader(Arc::clone(shared), pane_id, pid, pane.pty.incarnation(), reader);
         Ok(pane)
     }
 
@@ -5474,9 +5479,6 @@ impl ServerState {
         session.size = size;
         for window in &mut session.windows {
             window.set_viewport(viewport);
-            for pane in &pane_iter(window) {
-                let _ = pane.pty.resize(pane.rect_size());
-            }
         }
     }
 
@@ -5500,9 +5502,6 @@ impl ServerState {
         let viewport = viewport.expect("existing session has a pane viewport");
         for window in &mut session.windows {
             window.set_viewport(viewport);
-            for pane in &window.panes {
-                let _ = pane.pty.resize(pane.rect_size());
-            }
         }
     }
 
@@ -6897,9 +6896,17 @@ impl ServerState {
             return Ok(String::new());
         }
         if key == "history-limit" {
-            self.history_limit = value
+            let limit = value
                 .parse::<usize>()
                 .map_err(|_| "history-limit requires an integer".to_owned())?;
+            if self.history_limit != limit {
+                self.history_limit = limit;
+                for pane in self.sessions.iter().flat_map(|s| &s.windows).flat_map(|w| &w.panes) {
+                    if !pane.pty.is_shared() {
+                        pane.pty.with_stream(|stream| stream.history_policy(limit));
+                    }
+                }
+            }
             self.global_options.insert(key.to_owned(), value.to_owned());
             return Ok(String::new());
         }
@@ -7295,6 +7302,7 @@ impl ServerState {
             .map_err(|error| format!("pipe-pane: {error}"))?;
         let open = Arc::new(AtomicBool::new(true));
         let writer_open = Arc::clone(&open);
+        let writer_helper = Arc::clone(&helper);
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
         thread::Builder::new()
             .name(format!("tm-pipe-{pane_id}"))
@@ -7307,10 +7315,10 @@ impl ServerState {
                 }
                 writer_open.store(false, std::sync::atomic::Ordering::Release);
                 drop(stdin);
-                helper.terminate();
+                writer_helper.terminate();
             })
             .map_err(|error| format!("pipe-pane: {error}"))?;
-        self.pane_pipes.insert(pane_id, PanePipe { sender, open });
+        self.pane_pipes.insert(pane_id, PanePipe { sender, open, helper });
         Ok(String::new())
     }
 
@@ -9030,7 +9038,7 @@ impl ServerState {
         pane.start_path = start_path;
         pane.dead = false;
         if let Some(reader) = reader {
-            spawn_reader(Arc::clone(shared), pane_id, pid, reader);
+            spawn_reader(Arc::clone(shared), pane_id, pid, pane.pty.incarnation(), reader);
         }
         self.sync_group_windows(session_index);
         Ok(String::new())
@@ -9870,6 +9878,19 @@ impl ServerState {
             .flat_map(|session| &session.windows)
             .flat_map(|window| &window.panes)
             .find(|pane| pane.id == pane_id)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code, reason = "internal bootstrap has no wire caller yet"))]
+    fn observe_snapshot(&self, pane_id: u64) -> Result<(Subscription, Snapshot), Refusal> {
+        let pane = self.find_pane(pane_id).ok_or(Refusal::Ended)?;
+        if pane.dead {
+            return Err(Refusal::Ended);
+        }
+        if pane.pty.is_shared() || (pane.copy_mode.is_some() && pane.copy_source.is_none()) {
+            return Err(Refusal::ResyncRequired);
+        }
+        pane.pty.with_stream(|stream| stream.fresh(&pane.terminal, &self.observation))
+            .ok_or(Refusal::Ended)?
     }
 
     fn find_pane_location(&self, pane_id: u64) -> Option<(usize, usize, u64)> {
@@ -11655,7 +11676,7 @@ fn execute_request_inner(
             let pane = state
                 .find_pane_mut(pane_id)
                 .ok_or_else(|| "target pane no longer exists".to_owned())?;
-            pane.terminal.apply_control(terminal::TerminalControl::ClearHistory);
+            pane.apply_terminal_control(terminal::TerminalControl::ClearHistory);
             pane.copy_mode = None;
             pane.copy_source = None;
             Ok(String::new())
@@ -11672,7 +11693,7 @@ fn execute_request_inner(
             if reset && let Some(pane) = state.find_pane_mut(pane_id) {
                 pane.copy_mode = None;
                 pane.copy_source = None;
-                pane.terminal.apply_control(terminal::TerminalControl::Reset);
+                pane.apply_terminal_control(terminal::TerminalControl::Reset);
             }
             state.write_pane(pane_id, &bytes);
             Ok(String::new())
@@ -12029,14 +12050,14 @@ fn schedule_repeat_expiry(shared: &SharedState, client_id: u64, token: u64, dead
         });
 }
 
-fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, mut reader: std::fs::File) {
+fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation: Option<u64>, mut reader: std::fs::File) {
     thread::Builder::new()
         .name(format!("tm-pane-{pane_id}"))
         .spawn(move || {
             let mut buffer = [0_u8; 8192];
-            loop {
+            let drained = loop {
                 match reader.read(&mut buffer) {
-                    Ok(0) => break,
+                    Ok(0) => break true,
                     Ok(length) => {
                         let mut pipe_payload = None;
                         if let Ok(mut state) = shared.lock() {
@@ -12047,14 +12068,18 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, mut reader:
                             let pipe = state
                                 .pane_pipes
                                 .get(&pane_id)
-                                .map(|pipe| pipe.sender.clone());
-                            for pane in state
+                                .map(|pipe| (pipe.sender.clone(), Arc::clone(&pipe.open), Arc::clone(&pipe.helper)));
+                            let mut panes = state
                                 .sessions
                                 .iter_mut()
                                 .flat_map(|session| &mut session.windows)
                                 .flat_map(|window| &mut window.panes)
-                                .filter(|pane| pane.pty.pid() == pid)
-                            {
+                                .filter(|pane| pane.pty.pid() == pid && pane.pty.incarnation() == incarnation)
+                                .peekable();
+                            if let Some(pane) = panes.peek() {
+                                pane.pty.with_stream(|stream| stream.output(&buffer[..length]));
+                            }
+                            for pane in panes {
                                 let focus_requested = pane.terminal.output_state.focus_events();
                                 pane.terminal.feed(&buffer[..length]);
                                 focus_changed |= focus_requested != pane.terminal.output_state.focus_events();
@@ -12139,27 +12164,33 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, mut reader:
                                 }
                             }
                             if !updated {
-                                break;
+                                break false;
                             }
                         } else {
-                            break;
+                            break false;
                         }
-                        if let Some((pipe, bytes)) = pipe_payload {
-                            let _ = pipe.send(bytes);
+                        if let Some(((pipe, open, helper), bytes)) = pipe_payload
+                            && pipe.try_send(bytes).is_err()
+                        {
+                            open.store(false, Ordering::Release);
+                            helper.terminate();
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(error) => break error.raw_os_error() == Some(libc::EIO),
                 }
-            }
+            };
             if let Ok(mut state) = shared.lock() {
                 let exited = state
                     .sessions
                     .iter()
                     .flat_map(|session| &session.windows)
                     .flat_map(|window| &window.panes)
-                    .filter(|pane| pane.pty.pid() == pid)
-                    .map(|pane| pane.id)
+                    .filter(|pane| pane.pty.pid() == pid && pane.pty.incarnation() == incarnation)
+                    .map(|pane| {
+                        pane.pty.with_stream(|stream| stream.end(drained));
+                        pane.id
+                    })
                     .collect::<HashSet<_>>();
                 if state.remain_on_exit {
                     for pane in state
@@ -15142,10 +15173,6 @@ fn next_pane_id(window: &Window, current_id: u64, delta: isize) -> Option<u64> {
     Some(window.panes[next].id)
 }
 
-fn pane_iter(window: &Window) -> Vec<&Pane> {
-    window.panes.iter().collect()
-}
-
 trait PaneSize {
     fn rect_size(&self) -> Size;
 }
@@ -15167,6 +15194,61 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn observation_follows_layout_and_history_policy_without_copy_view_mutations() {
+        let mut fixture = RenderBenchmark::new(40, 8, 1);
+        let state = &mut fixture.state;
+        let pane_id = state.sessions[0].windows[0].panes[0].id;
+        let (mut observer, snapshot) = state.observe_snapshot(pane_id).unwrap();
+        let mut encoded = Vec::new();
+        snapshot.encode(|bytes| {
+            encoded.extend_from_slice(bytes);
+            true
+        }).unwrap();
+        let checkpoint = terminal::TerminalCheckpointV1::decode(&encoded).unwrap();
+        state.resize_session(fixture.session_id, Size::new(32, 6), false);
+        let resize = observer.next().unwrap().unwrap();
+        assert_eq!(resize.event(), &crate::pane_stream::Event::Control(
+            terminal::TerminalControl::Resize(Size::new(32, 6)),
+        ));
+        assert_eq!(resize.cut().geometry_epoch, checkpoint.cut().geometry_epoch + 1);
+        state.set_global_option("history-limit", "12").unwrap();
+        assert_eq!(observer.next().unwrap().unwrap().event(), &crate::pane_stream::Event::HistoryPolicy(12));
+        assert_eq!(state.find_pane(pane_id).unwrap().terminal.parser.screen().scrollback_capacity(), 10_000);
+        state.enter_copy_mode(None, None, false, false, true).unwrap();
+        assert!(matches!(observer.next(), Err(Refusal::ResyncRequired)));
+        assert!(matches!(state.observe_snapshot(pane_id), Err(Refusal::ResyncRequired)));
+    }
+
+    #[test]
+    fn respawn_ends_old_observation_and_assigns_a_new_incarnation() {
+        let mut fixture = RenderBenchmark::new(40, 8, 1);
+        let state = &mut fixture.state;
+        let pane_id = state.sessions[0].windows[0].panes[0].id;
+        let (mut old, snapshot) = state.observe_snapshot(pane_id).unwrap();
+        drop(snapshot);
+        state.respawn_pane(&Arc::new(Mutex::new(ServerState::new())), RespawnPaneOptions {
+            target: None,
+            command: &[],
+            cwd: None,
+            kill: true,
+            empty: true,
+            window_command: false,
+        }).unwrap();
+        let end = old.next().unwrap().unwrap();
+        assert_eq!(end.event(), &crate::pane_stream::Event::End { drained: false });
+        let (_fresh_observer, fresh) = state.observe_snapshot(pane_id).unwrap();
+        let mut encoded = Vec::new();
+        fresh.encode(|bytes| {
+            encoded.extend_from_slice(bytes);
+            true
+        }).unwrap();
+        let cut = terminal::TerminalCheckpointV1::decode(&encoded).unwrap().cut();
+        assert_ne!(cut.incarnation, end.cut().incarnation);
+        assert_eq!(cut.sequence, 0);
+        assert_eq!(cut.byte_offset, 0);
+    }
 
     #[test]
     fn stale_attach_frame_claim_preserves_pending_redraw_and_effect() {

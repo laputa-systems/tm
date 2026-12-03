@@ -706,6 +706,9 @@ impl Pane {
         prompt_history: &[Vec<u8>],
         mut source: Option<CopySource>,
     ) {
+        if source.is_none() {
+            self.pty.with_stream(crate::pane_stream::Sequencer::invalidate);
+        }
         let mut options = options;
         if let Some(source) = &source {
             options.history_floor = source.history_floor;
@@ -749,6 +752,33 @@ impl Pane {
             focused: self.focused,
             active_point: self.active_point,
             options: self.options.clone(),
+        }
+    }
+
+    pub(crate) fn apply_terminal_control(&mut self, control: TerminalControl) {
+        let screen = self.terminal.parser.screen();
+        let invalid = self.pty.is_shared() || screen.scrollback() != 0;
+        let changed = match control {
+            TerminalControl::Resize(size) => {
+                let (rows, cols) = screen.size();
+                (rows.get(), cols.get()) != (size.rows(), size.cols())
+            }
+            _ => true,
+        };
+        self.terminal.apply_control(control);
+        let io_failed = match control {
+            TerminalControl::Resize(size) => self.pty.resize(size).is_err(),
+            _ => false,
+        };
+        if changed || io_failed {
+            self.pty.with_stream(|stream| {
+                if invalid || io_failed {
+                    stream.invalidate();
+                }
+                if changed {
+                    stream.control(control);
+                }
+            });
         }
     }
 }
@@ -985,7 +1015,7 @@ impl Window {
                     pane.rect.cols.max(1),
                     pane.rect.rows.max(1),
                 );
-                pane.terminal.apply_control(TerminalControl::Resize(size));
+                pane.apply_terminal_control(TerminalControl::Resize(size));
                 if let Some(source) = &mut pane.copy_source
                     && let Some(mode) = &mut pane.copy_mode
                 {

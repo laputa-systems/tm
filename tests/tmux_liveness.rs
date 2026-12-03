@@ -114,6 +114,18 @@ fn nonreading_pipe_pane_does_not_block_commands() {
 }
 
 #[test]
+fn nonreading_pipe_pane_does_not_stop_its_producer() {
+    let scratch = Scratch::new("pipe-producer");
+    let tm = Mux::tm(&scratch, "tm");
+    create_session(&tm, "S", "printf 'READY\\n'; read line; yes X | head -c 3000000; printf '\\nTAIL\\n'; sleep 30");
+    tm.capture_until("S", "READY", Duration::from_secs(3));
+    tm.ok(&["pipe-pane", "-t", "S", "--", "exec sleep 30"]);
+    tm.ok(&["send-keys", "-t", "S", "go", "Enter"]);
+    tm.capture_until("S", "TAIL", Duration::from_secs(5));
+    assert_eq!(tm.body(&["display-message", "-p", "-t", "S", "#{pane_pipe}"]), "0");
+}
+
+#[test]
 fn copy_pipe_child_does_not_block_commands() {
     let scratch = Scratch::new("liveness-copy-pipe");
     let tm = Mux::tm(&scratch, "tm");

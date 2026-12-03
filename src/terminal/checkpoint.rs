@@ -17,7 +17,6 @@ impl TerminalCheckpointV1 {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by snapshot admission"))]
     pub(crate) fn retained_bytes(terminal: &PaneTerminal, limit: usize) -> Option<usize> {
         let state = &terminal.output_state;
         let sidecar = std::mem::size_of::<Self>() - std::mem::size_of::<Parser>()
@@ -38,6 +37,11 @@ impl TerminalCheckpointV1 {
     pub(crate) fn history_floor(&self) -> usize {
         self.terminal.history_floor
     }
+
+    #[cfg(test)]
+    pub(crate) fn cut(&self) -> CheckpointCut {
+        self.cut
+    }
 }
 
 const IDENTITY: &[u8] = b"tm/terminal-checkpoint/1/vt100-0.18.1/vte-0.15.0/schema-1\0";
@@ -51,7 +55,7 @@ pub(crate) struct CheckpointCut {
     pub(crate) geometry_epoch: u64,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "TS5 uses the wire codec; TS4 uses in-memory checkpoints"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "checkpoint encode and decode have no wire caller yet"))]
 impl TerminalCheckpointV1 {
     pub(crate) fn encode(&self) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();

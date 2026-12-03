@@ -9,6 +9,7 @@ mod config;
 mod copy_mode;
 mod model;
 mod options;
+mod pane_stream;
 mod protocol;
 mod pty;
 mod server;

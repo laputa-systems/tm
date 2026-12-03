@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use crate::model::Size;
+use crate::pane_stream::Sequencer;
 use rustix::termios::{Winsize, tcsetwinsize};
 
 const INPUT_QUEUE_LIMIT: usize = 16 * 1024 * 1024;
@@ -37,14 +38,19 @@ pub(crate) struct Pty {
     master: Arc<Mutex<File>>,
     input: Option<InputQueue>,
     pid: libc::pid_t,
+    incarnation: Option<u64>,
+    stream: Arc<Mutex<Option<Sequencer>>>,
 }
 
 impl Clone for Pty {
     fn clone(&self) -> Self {
+        self.with_stream(Sequencer::invalidate);
         Self {
             master: Arc::clone(&self.master),
             input: self.input.clone(),
             pid: self.pid,
+            incarnation: self.incarnation,
+            stream: Arc::clone(&self.stream),
         }
     }
 }
@@ -52,10 +58,13 @@ impl Clone for Pty {
 impl Pty {
     pub(crate) fn empty() -> io::Result<Self> {
         let master = File::open("/dev/null")?;
+        let incarnation = Sequencer::new_incarnation();
         Ok(Self {
             master: Arc::new(Mutex::new(master)),
             input: None,
             pid: 0,
+            incarnation,
+            stream: Self::new_stream(incarnation),
         })
     }
 
@@ -162,10 +171,13 @@ impl Pty {
                 }
             })
             ?;
+        let incarnation = Sequencer::new_incarnation();
         Ok(Self {
             master: Arc::new(Mutex::new(master_file)),
             input: Some(InputQueue { sender, queued }),
             pid,
+            incarnation,
+            stream: Self::new_stream(incarnation),
         })
     }
 
@@ -175,6 +187,22 @@ impl Pty {
 
     pub(crate) fn pid(&self) -> libc::pid_t {
         self.pid
+    }
+
+    fn new_stream(incarnation: Option<u64>) -> Arc<Mutex<Option<Sequencer>>> {
+        Arc::new(Mutex::new(incarnation.map(Sequencer::new)))
+    }
+
+    pub(crate) fn with_stream<R>(&self, apply: impl FnOnce(&mut Sequencer) -> R) -> Option<R> {
+        self.stream.lock().unwrap().as_mut().map(apply)
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.stream) > 1
+    }
+
+    pub(crate) fn incarnation(&self) -> Option<u64> {
+        self.incarnation
     }
 
     pub(crate) fn current_dir(&self) -> Option<String> {
@@ -242,6 +270,7 @@ impl Pty {
     }
 
     pub(crate) fn kill(&self) {
+        self.with_stream(|stream| stream.end(false));
         if self.is_empty() {
             return;
         }
