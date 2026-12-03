@@ -31,10 +31,18 @@ as described in [Wire protocol](#wire-protocol).
 
 Long-lived helpers follow the same separation as attach clients: foreground
 commands run outside the shared state lock, pane input and pipe-pane writes use
-ordered writer threads, and copy-pipe helpers run asynchronously. A pane's
-retained output checkpoints parsed scrollback plus the visible screen under the
-history budget, so replay, capture, and copy-mode search do not depend on
-replaying the entire stream on each key.
+ordered writer threads, and copy-pipe helpers run asynchronously. Each pane owns
+a typed terminal and bounded scrollback. Capture and copy-mode search read
+terminal rows directly; frozen copy and linked panes fork callback-free
+checkpoints. Attachment composes typed display snapshots and diffs them against
+the client's delivered surface. The old ANSI compositor is a test oracle only.
+
+The local [pane observation protocol](terminal-stream-design.md#pane-stream-v1)
+is separate from TUI attachment. Observation builds an immutable checkpoint and
+journals ordered pane output and controls only while needed. The reference
+consumer owns its own replica, viewport and selection and cannot write to the
+pane PTY. Replica history may be shorter than daemon history; the snapshot
+header and live resize/history-policy records report the effective limit.
 
 ## Lifecycle
 

@@ -205,6 +205,135 @@ the earlier multi-client regression. Input-to-all-clients p95 was
 unprivileged low-overhead Linux lock timing (this host denies perf events and
 tracefs access). The candidate is not promoted.
 
+## TS7 qualification
+
+The Linux x86_64 run used Ubuntu 22.04.5 (6.8.0-1060-aws, four vCPUs),
+Rust nightly `5b7b37aef`, and native optimized builds. The executable
+candidate was TS6 merge `d5ae7c9`. The render comparison used corrected
+TS1 baseline `b8229e7`; the inactive-stream comparison used pre-observation
+TS5 `4d4a61d`. The host readiness preflight and postflight accepted the
+reported timed runs. No history limit was reduced on either side of the TUI
+comparison.
+
+Five alternating pairs of the production-encoder fixtures (40 samples of
+20 iterations per run) gave these medians of run medians and ranges in µs:
+
+| Fixture | TS1 | TS6 |
+| --- | ---: | ---: |
+| 80×24, one pane | 68.26 (68.18–68.57) | 21.61 (21.40–21.95) |
+| 80×24, two panes | 78.78 (78.45–79.23) | 34.21 (34.17–34.30) |
+| 120×40, four panes | 207.4 (207.1–209.8) | 79.54 (76.15–79.87) |
+| Four-pane unchanged delta | 341.1 (339.1–343.0) | 66.35 (65.14–67.21) |
+| Four-pane changed delta | 342.2 (338.7–347.5) | 69.38 (68.69–69.53) |
+| Four-pane synchronized bell | 285.3 (280.8–287.7) | 66.49 (65.52–67.83) |
+| Copy viewport, 10,000 input rows | 89.99 (88.90–91.00) | 54.51 (54.25–54.79) |
+
+The changed-frame encoder is **4.93× faster** (80% lower median cost),
+clearing the 2× target and 25% minimum at that boundary. The baseline
+reparses its composed frame; typed composition eliminates that work. Earlier
+separate profiling located the encoder as the limiter at this boundary.
+This is not a 4.93× improvement in the PTY input-to-screen path.
+
+### Unobserved panes
+
+Five alternating PTY pairs per row compared TS5 with TS6. The latency column
+is pooled p95 (100 samples per side for typing/redraw, five otherwise).
+Bytes are client terminal egress, not internal socket traffic; RSS is the
+median sum of process high-water marks in KiB, not a simultaneous peak.
+Process work is the median sum of daemon and client Linux CPU ticks (100 Hz),
+including startup; the instrumentation cannot resolve sub-tick work.
+
+| Workload (panes/clients) | p95 ms | PTY bytes | RSS KiB | CPU ticks |
+| --- | ---: | ---: | ---: | ---: |
+| Typing (1/1) | 16.50 → 16.72 | 860 → 860 | 7,120 → 7,284 | 0 → 0 |
+| Typing (1/2) | 16.49 → 16.59 | 1,548 → 1,591 | 10,164 → 10,480 | 0 → 0 |
+| Typing (1/4) | 16.49 → 16.49 | 3,182 → 3,182 | 16,356 → 16,816 | 0 → 0 |
+| Typing (4/1) | 16.60 → 16.63 | 2,060 → 2,060 | 7,480 → 7,560 | 0 → 0 |
+| Typing (4/2) | 16.51 → 16.60 | 3,605 → 3,605 | 10,784 → 11,172 | 0 → 0 |
+| Typing (4/4) | 16.59 → 16.70 | 7,725 → 7,622 | 17,688 → 18,080 | 1 → 1 |
+| Typing (16/1) | 16.71 → 16.67 | 4,221 → 4,221 | 8,292 → 8,440 | 2 → 2 |
+| Typing (16/2) | 16.65 → 16.75 | 7,878 → 8,019 | 11,904 → 12,348 | 2 → 2 |
+| Typing (16/4) | 16.61 → 16.64 | 15,756 → 16,038 | 19,404 → 19,776 | 3 → 3 |
+| Full-screen redraw (1/1) | 16.58 → 16.71 | 5,140 → 5,140 | 7,464 → 7,652 | 0 → 0 |
+| Reconnect (1/1) | 1.31 → 1.29 | 810 → 810 | 7,088 → 7,308 | 0 → 0 |
+| Quiet copy, 10,000 rows (1/1) | 32.90 → 32.82 | 2,861 → 2,861 | 10,532 → 10,704 | 2 → 2 |
+| Noisy output (4/1) | 259.05 → 274.58 | 21,985 → 24,928 | 11,748 → 11,992 | 24 → 24 |
+
+The noisy latency medians were 228.18 → 258.22 ms, with overlapping ranges
+(210.51–259.05 → 211.83–274.58 ms) and control p95 of 2.09 → 2.71 ms.
+This sample does not establish a reproducible regression or rule one out.
+Detached injection-to-capture p95 was 2.88 → 2.79 ms. A separate five-pair
+TS1 comparison gave 1.38 → 2.02 ms reconnect p95 (the largest of five
+observations); the candidate was faster in four pairs. At 16 panes/four
+clients that comparison gave typing p95 16.72 → 16.53 ms, 51,768 → 15,615
+median terminal bytes and 5 → 3 combined CPU ticks.
+
+The controlled 16-pane run used 12 alternating pairs per client count,
+waited for every pane and every client marker, and sampled aggregated
+`smaps_rollup`. Medians of sampled peaks (KiB) and the ranges:
+
+| Clients | Peak RSS TS5 → TS6 | Peak PSS TS5 → TS6 |
+| --- | ---: | ---: |
+| 1 | 8,250 (8,088–8,596) → 8,436 (8,252–9,452) | 3,750 (3,620–4,096) → 3,806 (3,692–4,772) |
+| 2 | 11,964 (11,828–12,472) → 12,272 (12,044–12,516) | 4,687 (4,612–5,313) → 4,740.5 (4,705–5,061) |
+| 4 | 19,342 (19,124–19,592) → 19,832 (19,604–20,140) | 6,560 (6,471–6,790) → 6,668 (6,589–6,971) |
+
+No median rose above 2.6%; retained medians were the same as the sampled
+peak medians. All-client typing p95 was 16.73 → 16.65, 16.70 → 16.68,
+and 16.60 → 16.64 ms; all clients received the same number of bytes.
+
+### Observation costs and losses
+
+Five alternating pairs used the same detached producer with and without
+the actual optimized `observe_pane` consumer. The 40×8 fixture populates
+10,000 history rows and verifies the oldest retained marker before
+measurement. A local relay counts actual socket bytes. Its overhead and
+the example's per-record summary are included in elapsed time; neither is
+included in daemon-plus-replica CPU ticks. Reported aggregate peak RSS is
+the sum of process high-water marks; retained RSS is read after the marker.
+
+| Burst | Complete observations | Marker ms median (range), no observer → observed | Control ms median | Combined CPU ticks median | Peak RSS KiB median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100 rows | 5/5 | 2.92 (2.62–2.98) → 3.22 (2.96–3.65) | 1.01 → 1.09 | 0 → 0 | 6,556 → 11,384 |
+| 100,000 rows | 3/5 | 252.33 (239.17–256.13) → 223.70 (209.34–262.62) | 1.02 → 1.03 | 20 → 26 | 7,172 → 15,264 |
+
+Observed high-volume medians describe **completions only**: two runs
+terminated `Lagged`, while the producer still reached the canonical marker
+in 231.56 and 236.23 ms. This is not a speedup. Successful 100,000-row runs
+sent a median 1,452,010 live bytes (1,331,214–1,488,948), versus 24,928
+median PTY egress bytes in the separate four-pane attached-output test
+above. They represent different terminal surfaces, not an interchangeable
+transport. The 100-row stream sent 1,278 median live bytes, plus a 371,931-byte
+bootstrap and 23 request bytes. Bootstrap cost was 7.25 ms median
+(7.13–8.01). On the 100-row runs the raw socket resume fence took 0.135 ms
+median and delivery through the final marker 0.155 ms; this does not time
+rebuilding or applying the suffix in a reference consumer. Retained RSS
+medians were 6,556 → 11,372 KiB and 7,172 → 15,264 KiB respectively.
+
+Reproduce with the [isolation wrapper](testing.md#terminal-stream-qualification),
+using the release-profile binaries built from the three revisions above:
+
+```sh
+isolated cargo build --locked --release --bin tm --example observe_pane
+isolated python3 benches/qualification_tui.py "$TS5_BIN" target/release/tm 5 extended
+isolated python3 benches/qualification_tui.py "$TS5_BIN" target/release/tm 5
+isolated python3 benches/qualification_tui.py "$TS5_BIN" target/release/tm 12 memory16
+isolated python3 benches/qualification_tui.py "$TS1_BIN" target/release/tm 5 extended
+isolated python3 benches/qualification_stream.py target/release/tm target/release/examples/observe_pane --pairs 5
+```
+
+**Not qualified:** The concurrent frozen-copy fixture
+(`isolated python3 benches/qualification_tui.py "$TS5_BIN" target/release/tm 5 copy-output`)
+did not see its expected oldest history marker on the TS5 baseline; no
+candidate speed or correctness inference follows from that run. Observer
+coexistence with an attached TUI and nonreader teardown are correctness tests,
+not measured performance here. Reference-consumer resume processing and
+actual topology lock hold time are unmeasured. **Needs environment:** native
+arm64 performance gates (see [roadmap Status](roadmap.md#ts7-host-gates)),
+and Linux profiling access (`perf stat -e task-clock true` is denied here;
+`/sys/kernel/tracing` is inaccessible). Lock-hold instrumentation still
+needs a measurement driver; a successful privilege probe is not a lock result.
+
 ## Benchmark boundary before TS1
 
 - `ServerState::render_session_with_clear` is shared: it composes ANSI, updates

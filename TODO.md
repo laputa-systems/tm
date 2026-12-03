@@ -389,6 +389,15 @@ if it outlives the pipe. Reference: `cmd-pipe-pane.c` (close, replace, and
 write callback), `window.c` (destroy readiness and teardown), `server-fn.c`
 (pane kill and exit), `spawn.c` (respawn), and `server.c` (child reaping).
 
+### TMUX-82 · P3 · Match incomplete time directives in musl release builds
+
+- **Area:** Format parity
+- **Where:** `src/server.rs` `format_strftime`, `tests/tmux_cli_flags.rs`
+- **Problem:** On Linux x86_64, `make qualify TARGET=x86_64-unknown-linux-musl` fails `display::display_display_message_flags_match_the_reference`: `display-message -p %` gives an empty line from the static dist binary, while the pinned tmux 3.8 reference gives a literal percent and newline. It reproduces against both TS5 (`4d4a61d`) and TS6 (`d5ae7c9`) dist binaries; the GNU host test passes. The format helper delegates expansion to the platform's `strftime`.
+- **Recommendation:** Specify the intended literal/incomplete directive behavior and compare both host and dist builds against the pinned reference, including valid directives and escaped percent signs. Do not weaken the existing differential probe.
+- **Fix with:** reference-parity
+- **Effort:** S
+
 ### TMUX-14 · P4 · Last pane is a single slot, not tmux's history
 
 - **Area:** Panes
