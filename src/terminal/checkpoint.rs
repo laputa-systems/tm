@@ -24,10 +24,6 @@ impl TerminalCheckpointV1 {
     pub(crate) fn history_floor(&self) -> usize {
         self.terminal.history_floor
     }
-
-    pub(crate) fn terminal_width(&self) -> std::num::NonZeroU16 {
-        self.terminal.parser.screen().size().1
-    }
 }
 
 const IDENTITY: &[u8] = b"tm/terminal-checkpoint/1/vt100-0.18.1/vte-0.15.0/schema-1\0";

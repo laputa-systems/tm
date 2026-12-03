@@ -1168,9 +1168,49 @@ impl CopyModeState {
         self.sync_parser(parser);
     }
 
-    pub(crate) fn resize_source(&mut self, parser: &mut Parser, history_floor: usize) {
+    pub(crate) fn resize_source(
+        &mut self,
+        previous: &Parser,
+        previous_origin: (usize, usize),
+        parser: &mut Parser,
+        history_floor: usize,
+        origin: (usize, usize),
+    ) {
+        let mut previous = CopyLines::new(previous, self.history_floor);
+        let previous_starts = previous.logical_row_starts(previous_origin);
+        let mut next = CopyLines::new(parser, history_floor);
+        let next_starts = next.logical_row_starts(origin);
+        let mut remap = |position: CopyPosition| {
+            let index = position.row.min(previous_starts.len() - 1);
+            let (line, start) = previous_starts[index];
+            let old_text = previous.line(index);
+            let col = crate::cells::char_index_to_display_column(old_text, position.col);
+            let end_of_row = position.col != 0 && position.col >= old_text.chars().count();
+            let goal = (line, start + col);
+            let mut row = next_starts.partition_point(|&point| point <= goal).saturating_sub(1);
+            if end_of_row && row > 0 && next_starts[row] == goal && next_starts[row - 1].0 == line {
+                row -= 1;
+            }
+            let (target_line, start) = next_starts[row];
+            let text = next.line(row);
+            let col = if target_line < line {
+                text.chars().count()
+            } else {
+                let target_col = goal.1.saturating_sub(start);
+                let index = crate::cells::display_column_to_char_index(text, target_col);
+                let previous_index = crate::cells::display_column_to_char_index(old_text, col);
+                index.saturating_sub(previous_index.saturating_sub(position.col))
+            };
+            CopyPosition { row, col }
+        };
+        self.anchor = self.anchor.map(&mut remap);
+        self.mark = self.mark.map(&mut remap);
+        self.mouse_anchor = self.mouse_anchor.map(&mut remap);
+        self.search_origin = self.search_origin.map(&mut remap);
+        self.cursor = remap(self.cursor);
         self.history_floor = history_floor;
         self.clamp_to_parser(parser);
+        self.keep_cursor_visible(parser);
         self.update_cursor_x(parser);
         self.sync_parser(parser);
     }
@@ -2385,6 +2425,18 @@ impl<'a> CopyLines<'a> {
 
     fn wrapped(&self, row: usize) -> bool {
         self.parser.screen().retained_row(row + self.floor).is_some_and(|row| row.wrapped)
+    }
+
+    fn logical_row_starts(&mut self, mut point: (usize, usize)) -> Vec<(usize, usize)> {
+        (0..self.len).map(|row| {
+            let start = point;
+            if self.wrapped(row) {
+                point.1 += crate::cells::display_width(self.line(row));
+            } else {
+                point = (point.0 + 1, 0);
+            }
+            start
+        }).collect()
     }
 }
 

@@ -240,20 +240,23 @@ impl Screen {
     ///
     /// The oldest rows beyond retained capacity are discarded. This projection
     /// is not a substitute for resizing a continuing terminal session.
+    /// Returns the logical line and column at the start of the retained view.
     pub fn reflow_copy_view(
         &mut self,
         rows: core::num::NonZeroU16,
         cols: core::num::NonZeroU16,
         history_floor: usize,
-    ) {
+    ) -> (usize, usize) {
         let size = crate::grid::Size { rows, cols };
-        let projected = self.grid().reflow_copy_view(size, self.grid.scrollback_capacity(), history_floor);
+        let (projected, origin) =
+            self.grid().reflow_copy_view(size, self.grid.scrollback_capacity(), history_floor);
         if self.alternate_screen() {
             self.grid.set_size(size, |_| {});
         } else {
             self.alternate_grid.set_size(size, |_| {});
         }
         *self.grid_mut() = projected;
+        origin
     }
 
     /// Returns the current size of the terminal.
