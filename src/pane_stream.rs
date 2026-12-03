@@ -569,10 +569,7 @@ mod tests {
             match delivery.event() {
                 Event::Output(bytes) => replica.feed(bytes),
                 Event::Control(control) => replica.apply_control(*control),
-                Event::Resize(size, Some(limit)) => {
-                    replica.apply_control(TerminalControl::Resize(*size));
-                    replica.limit_replica_history(*limit);
-                }
+                Event::Resize(size, Some(limit)) => replica.resize_replica(*size, *limit),
                 Event::Resize(_, None) => panic!("unexpected oversized resize"),
                 Event::HistoryPolicy(limit) => {
                     assert_eq!(*limit, 0);

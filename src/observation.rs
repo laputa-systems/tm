@@ -2,7 +2,7 @@ use crate::pane_stream::{Event, Refusal};
 pub use crate::pane_stream::Termination;
 use crate::protocol::observation::{self, BACKEND, Cursor, Message, Observe};
 use crate::protocol::{PROTOCOL_VERSION, Request, encode_request, read_version, write_version};
-use crate::terminal::{MAX_CHECKPOINT_BYTES, PaneTerminal, REPLICA_BUDGET, TerminalCheckpointV1, TerminalControl};
+use crate::terminal::{MAX_CHECKPOINT_BYTES, PaneTerminal, REPLICA_BUDGET, TerminalCheckpointV1};
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -169,12 +169,7 @@ impl Observer {
                 }
                 let limit = limit.filter(|&limit| PaneTerminal::replica_capacity(size.cols(), size.rows(), limit).is_some())
                     .ok_or_else(|| invalid("invalid resize history capacity"))?;
-                let current = self.terminal.parser.screen().primary_scrollback_capacity();
-                if limit < current {
-                    self.terminal.limit_replica_history(limit);
-                }
-                self.terminal.apply_control(TerminalControl::Resize(size));
-                self.terminal.limit_replica_history(limit);
+                self.terminal.resize_replica(size, limit);
                 self.history_policy = Some(limit);
             }
             Event::Control(control) => self.terminal.apply_control(control),
@@ -276,6 +271,66 @@ fn summarize(rows: impl Iterator<Item = String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Size;
+    use crate::terminal::TerminalControl;
+
+    fn check_resize_history_against_unclamped(growing: bool) {
+        let cols = 4000;
+        let tallest = (1..200)
+            .take_while(|&rows| PaneTerminal::replica_history_limit(Size::new(cols, rows), 0).is_some())
+            .last().unwrap();
+        let tall = Size::new(cols, tallest);
+        let short = Size::new(cols, tallest - 10);
+        let (old, new) = if growing { (short, tall) } else { (tall, short) };
+        let old_limit = PaneTerminal::replica_history_limit(old, 10_000).unwrap();
+        let new_limit = PaneTerminal::replica_history_limit(new, 10_000).unwrap();
+        assert!(PaneTerminal::replica_history_limit(tall, 10_000).unwrap() < 10);
+
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let mut terminal = PaneTerminal::new(old, old_limit);
+        terminal.parser.bound_replica_metadata();
+        let mut unclamped = PaneTerminal::new(old, 10_000);
+        for line in 0..usize::from(old.rows()) + old_limit - 1 {
+            let text = format!("ROW_{line:04}\r\n");
+            terminal.feed_replica(text.as_bytes());
+            unclamped.feed_replica(text.as_bytes());
+        }
+        assert_eq!(terminal.parser.screen().scrollback_len(), old_limit);
+        assert_eq!(unclamped.parser.screen().scrollback_len(), old_limit);
+        let mut observer = Observer {
+            socket,
+            cursor: Cursor { daemon: [0; 2], backend: BACKEND, cut: Default::default() },
+            pane: 0,
+            terminal,
+            history_policy: Some(old_limit),
+            viewport: 0,
+            selection: None,
+            ended: false,
+        };
+        let cut = crate::terminal::CheckpointCut { sequence: 1, geometry_epoch: 1, ..Default::default() };
+        observation::write(&mut peer, Message::Record(cut, 0, Event::Resize(new, Some(new_limit)))).unwrap();
+        unclamped.apply_control(TerminalControl::Resize(new));
+        assert!(observer.advance().unwrap());
+        assert_eq!(observer.history_policy(), Some(new_limit));
+        let actual = observer.terminal.parser.screen();
+        let expected = unclamped.parser.screen();
+        let kept = expected.scrollback_len().min(new_limit);
+        assert_eq!(actual.scrollback_len(), kept, "retained history row count");
+        for offset in [0, kept] {
+            assert!(actual.viewport_rows(offset, 0, cols).eq(expected.viewport_rows(offset, 0, cols)),
+                "viewport differs from unclamped resize at offset {offset}");
+        }
+    }
+
+    #[test]
+    fn growing_replica_pulls_history_before_lowering_limit() {
+        check_resize_history_against_unclamped(true);
+    }
+
+    #[test]
+    fn shrinking_replica_raises_limit_before_pushing_history() {
+        check_resize_history_against_unclamped(false);
+    }
 
     #[test]
     fn selection_may_end_at_the_exclusive_right_edge() {
