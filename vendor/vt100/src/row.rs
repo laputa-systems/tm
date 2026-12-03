@@ -9,7 +9,7 @@ struct Links {
 
 #[derive(Clone, Debug)]
 pub struct Row {
-    cells: Vec<crate::Cell>,
+    cells: Arc<Vec<crate::Cell>>,
     wrapped: bool,
     links: Option<Box<Links>>,
 }
@@ -20,7 +20,7 @@ impl Row {
         out.short(self.cols())?;
         out.byte(u8::from(self.wrapped))?;
         out.cells(self.cells.len())?;
-        for cell in &self.cells {
+        for cell in self.cells.iter() {
             cell.encode_checkpoint(out)?;
         }
         out.short(self.links().len().try_into().ok()?)?;
@@ -84,15 +84,19 @@ impl Row {
             links.tabs.push((start, end));
         }
         let links = (!links.cells.is_empty() || !links.tabs.is_empty()).then(|| Box::new(links));
-        Some(Self { cells, wrapped, links })
+        Some(Self { cells: Arc::new(cells), wrapped, links })
     }
 
     pub fn new(cols: u16) -> Self {
         Self {
-            cells: vec![crate::Cell::new(); usize::from(cols)],
+            cells: Arc::new(vec![crate::Cell::new(); usize::from(cols)]),
             wrapped: false,
             links: None,
         }
+    }
+
+    fn cells_mut(&mut self) -> &mut Vec<crate::Cell> {
+        Arc::make_mut(&mut self.cells)
     }
 
     fn cols(&self) -> u16 {
@@ -104,7 +108,7 @@ impl Row {
     }
 
     pub fn clear(&mut self, attrs: crate::attrs::Attrs) {
-        for cell in &mut self.cells {
+        for cell in self.cells_mut() {
             cell.clear(attrs);
         }
         self.wrapped = false;
@@ -112,7 +116,7 @@ impl Row {
     }
 
     pub fn reset(&mut self) {
-        self.cells.fill(crate::Cell::new());
+        self.cells_mut().fill(crate::Cell::new());
         self.wrapped = false;
         self.links = None;
     }
@@ -180,7 +184,7 @@ impl Row {
             meta.tabs.retain(|&(start, end)| col < start || col >= end);
             self.trim_metadata();
         }
-        self.cells.get_mut(usize::from(col))
+        self.cells_mut().get_mut(usize::from(col))
     }
 
     /// Inserts empty cells without changing the size of the row.
@@ -197,7 +201,8 @@ impl Row {
             return;
         }
 
-        let is_wide_continuation = self.cells.get_mut(usize::from(i)).is_some_and(|cell| {
+        let cells = self.cells_mut();
+        let is_wide_continuation = cells.get_mut(usize::from(i)).is_some_and(|cell| {
             let is_wc = cell.is_wide_continuation();
             if is_wc {
                 cell.set_wide_continuation(false);
@@ -205,7 +210,7 @@ impl Row {
             is_wc
         });
 
-        let slice = &mut self.cells[usize::from(i)..];
+        let slice = &mut cells[usize::from(i)..];
         slice.rotate_right(count);
         slice[..count].fill(crate::Cell::new());
         if let Some(links) = &mut self.links {
@@ -250,7 +255,7 @@ impl Row {
         }
 
         let count = usize::from(range.end - range.start);
-        let slice = &mut self.cells[usize::from(range.start)..];
+        let slice = &mut self.cells_mut()[usize::from(range.start)..];
         slice[..count].fill(crate::Cell::new());
         slice.rotate_left(count);
         if let Some(links) = &mut self.links {
@@ -279,7 +284,7 @@ impl Row {
     pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
         let wide = self.cells[usize::from(i)].is_wide();
         self.clear_wide(i);
-        self.cells[usize::from(i)].clear(attrs);
+        self.cells_mut()[usize::from(i)].clear(attrs);
         if let Some(meta) = &mut self.links {
             meta.tabs.retain(|&(start, end)| i < start || i >= end);
         }
@@ -294,14 +299,14 @@ impl Row {
     }
 
     pub fn truncate(&mut self, len: u16) {
-        self.cells.truncate(usize::from(len));
+        self.cells_mut().truncate(usize::from(len));
         self.set_truncated();
     }
 
     fn set_truncated(&mut self) {
         self.wrapped = false;
         let mut retained = self.cols();
-        if let Some(last_cell) = self.cells.last_mut() {
+        if let Some(last_cell) = self.cells_mut().last_mut() {
             if last_cell.is_wide() {
                 last_cell.clear(*last_cell.attrs());
                 retained -= 1;
@@ -317,7 +322,7 @@ impl Row {
 
     fn grow_unchecked(&mut self, len: u16, cell: crate::Cell) {
         debug_assert!(self.cells.len() < usize::from(len));
-        self.cells.resize(len.into(), cell);
+        self.cells_mut().resize(len.into(), cell);
         self.wrapped = false;
     }
 
@@ -349,8 +354,12 @@ impl Row {
             .take_while(|c| **c == crate::cell::Cell::DEFAULT)
             .count();
         let tab_end = self.links.as_ref().and_then(|meta| meta.tabs.last()).map_or(0, |&(_, end)| usize::from(end));
-        self.cells.truncate((self.cells.len() - excess).max(tab_end));
-        self.cells.shrink_to_fit();
+        let len = (self.cells.len() - excess).max(tab_end);
+        if len != self.cells.capacity() {
+            let cells = self.cells_mut();
+            cells.truncate(len);
+            cells.shrink_to_fit();
+        }
     }
 
     pub fn wrap(&mut self, wrap: bool) {
@@ -372,14 +381,14 @@ impl Row {
                 // Clear the cell in place instead of indexing past
                 // the end.
                 let attrs = *self.cells[col_idx].attrs();
-                self.cells[col_idx].clear(attrs);
+                self.cells_mut()[col_idx].clear(attrs);
                 self.set_hyperlink(col, None);
                 return;
             }
-            &mut self.cells[next]
+            &mut self.cells_mut()[next]
         } else if cell.is_wide_continuation() {
             self.set_hyperlink(col - 1, None);
-            &mut self.cells[usize::from(col - 1)]
+            &mut self.cells_mut()[usize::from(col - 1)]
         } else {
             return;
         };
@@ -432,7 +441,7 @@ impl Row {
             return;
         }
         let mut next_column = 0;
-        for (column, cell) in (0..width).zip(&self.cells) {
+        for (column, cell) in (0..width).zip(self.cells.iter()) {
             if column < next_column || cell.is_wide_continuation() {
                 continue;
             }
@@ -826,6 +835,43 @@ pub(crate) fn tab_reaches_standard_stop(start: u16, end: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forked_cells_detach_for_every_row_mutation() {
+        let attrs = crate::attrs::Attrs::default();
+        let mut row = Row::new(16);
+        row.get_mut(0).unwrap().set('界', attrs);
+        row.get_mut(1).unwrap().set_wide_continuation(true);
+        row.tab(2, 8);
+        row.get_mut(8).unwrap().set('X', attrs);
+        row.set_hyperlink(8, Some(Arc::new("id=1;https://example.com".into())));
+        let mut expected = String::new();
+        row.write_copy_contents(&mut expected, 16);
+        let edits: [fn(&mut Row); 10] = [
+            |r| r.get_mut(8).unwrap().set('Y', crate::attrs::Attrs::default()),
+            |r| r.clear(crate::attrs::Attrs::default()),
+            Row::reset,
+            |r| r.insert(1, 2),
+            |r| r.remove(0..2),
+            |r| r.erase(1, crate::attrs::Attrs::default()),
+            |r| r.truncate(1),
+            |r| r.grow(17, crate::Cell::new()),
+            Row::trim,
+            |r| r.clear_wide(1),
+        ];
+        for edit in edits {
+            let mut fork = row.clone();
+            assert!(Arc::ptr_eq(&fork.cells, &row.cells));
+            edit(&mut fork);
+            assert!(!Arc::ptr_eq(&fork.cells, &row.cells));
+            let mut text = String::new();
+            row.write_copy_contents(&mut text, 16);
+            assert_eq!(text, expected);
+            assert!(row.hyperlink(8).is_some());
+            assert_eq!(row.tabs(), &[(2, 8)]);
+            assert!(row.get(1).unwrap().is_wide_continuation());
+        }
+    }
 
     #[test]
     fn tab_identity_shifts_with_the_row_and_drops_when_overwritten() {

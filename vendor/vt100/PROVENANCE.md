@@ -14,6 +14,8 @@ The patch also exposes indexed retained rows without moving the viewport,
 and stores intact horizontal tab spans alongside links for copy-mode reads.
 The checkpoint patch adds a callback-free parser fork and a checked codec for
 both grids, cells, retained rows and the pinned vte continuation.
+Forked grids share cell backing until the first row edit; row metadata
+remains independent.
 The vendored crate does not include the optional embedded I/O adapter or
 dependencies for unpublished upstream integration tests.
 
