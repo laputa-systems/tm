@@ -148,6 +148,59 @@ fn stalled_pipe_pane_closes_at_the_buffer_limit_without_stalling_its_producer() 
 }
 
 #[test]
+fn killing_panes_releases_stalled_pipe_backlog() {
+    let scratch = Scratch::new("pipe-reclaim");
+    let tm = Mux::tm(&scratch, "tm");
+    create_session(&tm, "anchor", "sleep 60");
+    let gate = scratch.root().join("read");
+    let script = "stty -echo; printf 'READY\\n'; read line; head -c 7900000 /dev/zero | tr '\\000' X; printf '\\nTAIL\\n'; sleep 60";
+    for index in 0..10 {
+        let output = scratch.root().join(format!("out{index}"));
+        create_session(&tm, "S", script);
+        tm.capture_until("S", "READY", Duration::from_secs(3));
+        let helper = format!(
+            "i=0; while [ ! -f '{}' ]; do [ \"$i\" -lt 300 ] || exit 1; i=$((i+1)); sleep 0.1; done; exec cat > '{}'",
+            gate.display(), output.display()
+        );
+        tm.ok(&["pipe-pane", "-t", "S", "--", &helper]);
+        tm.ok(&["send-keys", "-t", "S", "go", "Enter"]);
+        tm.capture_until("S", "TAIL", Duration::from_secs(5));
+        assert_eq!(tm.body(&["display-message", "-p", "-t", "S", "#{pane_pipe}"]), "1", "pipe {index} ran out of capacity");
+        if index == 9 {
+            std::fs::write(&gate, []).expect("release pipe helpers");
+            let expected = "X".repeat(7_900_000) + "\r\nTAIL\r\n";
+            assert!(wait_for_file_contents(&output, &expected, Duration::from_secs(5)));
+        }
+        tm.ok(&["kill-pane", "-t", "S"]);
+    }
+}
+
+#[test]
+fn pipe_pane_delivers_pending_output_after_pty_eof() {
+    let scratch = Scratch::new("pipe-eof");
+    let tm = Mux::tm(&scratch, "tm");
+    create_session(&tm, "anchor", "sleep 30");
+    create_session(&tm, "S", "stty -echo; printf 'READY\\n'; read line; head -c 3000000 /dev/zero | tr '\\000' X; printf '\\nTAIL\\n'");
+    tm.capture_until("S", "READY", Duration::from_secs(3));
+    let gate = scratch.root().join("read");
+    let output = scratch.root().join("out");
+    let helper = format!(
+        "i=0; while [ ! -f '{}' ]; do [ \"$i\" -lt 150 ] || exit 1; i=$((i+1)); sleep 0.1; done; exec cat > '{}'",
+        gate.display(), output.display()
+    );
+    tm.ok(&["pipe-pane", "-t", "S", "--", &helper]);
+    tm.ok(&["send-keys", "-t", "S", "go", "Enter"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tm.run(&["has-session", "-t", "S"]).status.success() {
+        assert!(Instant::now() < deadline, "pane did not reach EOF");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::write(&gate, []).expect("release pipe helper");
+    let expected = "X".repeat(3_000_000) + "\r\nTAIL\r\n";
+    assert!(wait_for_file_contents(&output, &expected, Duration::from_secs(5)));
+}
+
+#[test]
 fn copy_pipe_child_does_not_block_commands() {
     let scratch = Scratch::new("liveness-copy-pipe");
     let tm = Mux::tm(&scratch, "tm");

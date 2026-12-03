@@ -1298,7 +1298,7 @@ const PIPE_PANE_LIMIT: usize = 8 * 1024 * 1024;
 const PIPE_DAEMON_LIMIT: usize = 64 * 1024 * 1024;
 
 struct PanePipe {
-    sender: std::sync::mpsc::Sender<PipePayload>,
+    sender: Option<std::sync::mpsc::Sender<PipePayload>>,
     open: Arc<AtomicBool>,
     writer: UnixStream,
     pending: Arc<AtomicUsize>,
@@ -1310,12 +1310,10 @@ impl PanePipe {
         self.open.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn close(&self) {
-        self.open.store(false, Ordering::Release);
-        let _ = self.writer.shutdown(Shutdown::Write);
-    }
-
     fn send(&self, bytes: &[u8]) -> bool {
+        let Some(sender) = &self.sender else {
+            return false;
+        };
         if !self.is_open() {
             return false;
         }
@@ -1326,7 +1324,13 @@ impl PanePipe {
         let Some(daemon) = PipeReservation::take(&self.total, charge, PIPE_DAEMON_LIMIT) else {
             return false;
         };
-        self.sender.send(PipePayload { bytes: bytes.into(), _reservations: [pane, daemon] }).is_ok()
+        sender.send(PipePayload { bytes: bytes.into(), _reservations: [pane, daemon] }).is_ok()
+    }
+}
+
+impl Drop for PanePipe {
+    fn drop(&mut self) {
+        let _ = self.writer.shutdown(Shutdown::Write);
     }
 }
 
@@ -7269,6 +7273,7 @@ impl ServerState {
 
     fn pipe_pane(
         &mut self,
+        shared: &SharedState,
         target: Option<&str>,
         command: Option<&str>,
         toggle: bool,
@@ -7280,11 +7285,7 @@ impl ServerState {
         let had_pipe = self
             .pane_pipes
             .remove(&pane_id)
-            .is_some_and(|pipe| {
-                let was_open = pipe.is_open();
-                pipe.close();
-                was_open
-            });
+            .is_some_and(|pipe| pipe.is_open());
         let Some(command) = command.filter(|command| !command.is_empty()) else {
             return Ok(String::new());
         };
@@ -7308,6 +7309,7 @@ impl ServerState {
             .map_err(|error| format!("pipe-pane: {error}"))?;
         let open = Arc::new(AtomicBool::new(true));
         let writer_open = Arc::clone(&open);
+        let writer_state = Arc::downgrade(shared);
         let (sender, receiver) = std::sync::mpsc::channel::<PipePayload>();
         thread::Builder::new()
             .name(format!("tm-pipe-{pane_id}"))
@@ -7317,12 +7319,21 @@ impl ServerState {
                         break;
                     }
                 }
+                drop(receiver);
                 writer_open.store(false, std::sync::atomic::Ordering::Release);
                 let _ = stdin.shutdown(Shutdown::Write);
+                if let Some(state) = writer_state.upgrade()
+                    && let Ok(mut state) = state.lock()
+                    && state.pane_pipes.get(&pane_id).is_some_and(|pipe| {
+                        pipe.sender.is_none() && Arc::ptr_eq(&pipe.open, &writer_open)
+                    })
+                {
+                    state.pane_pipes.remove(&pane_id);
+                }
             })
             .map_err(|error| format!("pipe-pane: {error}"))?;
         self.pane_pipes.insert(pane_id, PanePipe {
-            sender,
+            sender: Some(sender),
             open,
             writer,
             pending: Arc::new(AtomicUsize::new(0)),
@@ -7332,7 +7343,6 @@ impl ServerState {
     }
 
     fn remove_exited_panes(&mut self, pane_ids: &HashSet<u64>) {
-        let mut removed = Vec::new();
         let mut affected_sessions = HashSet::new();
         self.sessions.retain_mut(|session| {
             for window in &mut session.windows {
@@ -7348,7 +7358,6 @@ impl ServerState {
                 for id in &ids {
                     let _ = window.layout.remove(*id);
                 }
-                removed.extend(ids);
                 window.panes.retain(|pane| !pane_ids.contains(&pane.id));
                 for (index, pane) in window.panes.iter_mut().enumerate() {
                     pane.index = index as u32;
@@ -7388,9 +7397,6 @@ impl ServerState {
                 true
             }
         });
-        for id in removed {
-            self.pane_pipes.remove(&id);
-        }
         // Pane exit can collapse a split without going through kill-pane.
         // Reflow every surviving window so its PTY receives the new geometry
         // and SIGWINCH just like an explicit pane close.
@@ -11945,7 +11951,7 @@ fn execute_request_inner(
             target,
             command,
             toggle,
-        } => state.pipe_pane(target.as_deref(), command.as_deref(), toggle),
+        } => state.pipe_pane(shared, target.as_deref(), command.as_deref(), toggle),
         Request::KillServer => {
             if let Some(gate) = &state.shutdown {
                 gate.begin_close(SocketAfterClose::Leave);
@@ -12163,10 +12169,8 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
                                 } else {
                                     state.mark_pane_output_dirty();
                                 }
-                                if state.pane_pipes.get(&pane_id).is_some_and(|pipe| !pipe.send(&buffer[..length]))
-                                    && let Some(pipe) = state.pane_pipes.remove(&pane_id)
-                                {
-                                    pipe.close();
+                                if state.pane_pipes.get(&pane_id).is_some_and(|pipe| !pipe.send(&buffer[..length])) {
+                                    state.pane_pipes.remove(&pane_id);
                                 }
                             }
                             if !updated {
@@ -12192,6 +12196,13 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
                         pane.id
                     })
                     .collect::<HashSet<_>>();
+                for id in &exited {
+                    if drained && let Some(pipe) = state.pane_pipes.get_mut(id) && pipe.is_open() {
+                        drop(pipe.sender.take());
+                    } else {
+                        state.pane_pipes.remove(id);
+                    }
+                }
                 if state.remain_on_exit {
                     for pane in state
                         .sessions
