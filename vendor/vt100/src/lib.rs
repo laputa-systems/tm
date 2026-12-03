@@ -80,4 +80,15 @@ pub struct RetainedRow<'a> {
     pub hyperlinks: &'a [(u16, alloc::sync::Arc<alloc::string::String>)],
     /// Whether this row soft-wraps to the next row.
     pub wrapped: bool,
+    pub(crate) tabs: &'a [(u16, u16)],
+}
+
+impl RetainedRow<'_> {
+    /// Returns half-open column spans that can be represented by a horizontal tab.
+    pub fn tab_spans(&self) -> impl Iterator<Item = (u16, u16)> + '_ {
+        self.tabs
+            .iter()
+            .copied()
+            .filter(|&(start, end)| row::tab_reaches_standard_stop(start, end))
+    }
 }
