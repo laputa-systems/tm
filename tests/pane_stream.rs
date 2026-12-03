@@ -316,6 +316,24 @@ fn resize_over_replica_budget_preserves_the_last_applied_grid() {
 }
 
 #[test]
+fn observer_stays_connected_through_short_line_burst_with_full_history() {
+    let scratch = Scratch::new("pburst");
+    let mux = Mux::tm(&scratch, "m");
+    mux.ok(&[
+        "new-session", "-d", "-s", "S", "-x", "280", "-y", "24", "--", "sh", "-c",
+        "awk 'BEGIN {for (i=0; i<10024; i++) print \"x\"}'; printf 'HISTORY_READY\\n'; read -r input; awk 'BEGIN {for (i=0; i<1200; i++) print \"x\"}'; printf 'BURST_DONE\\n'; read -r input",
+    ]);
+    assert!(mux.capture_until("S", "HISTORY_READY", WAIT).contains("HISTORY_READY"));
+    let pane = mux.body(&["display-message", "-p", "-t", "S", "#{pane_id}"])
+        .strip_prefix('%').unwrap().parse().unwrap();
+    let mut observer = Observer::connect(mux.socket(), pane, WAIT).unwrap();
+    mux.ok(&["send-keys", "-t", "S", "go", "Enter"]);
+    advance_until(&mut observer, "BURST_DONE");
+    mux.ok(&["send-keys", "-t", "S", "done", "Enter"]);
+    while observer.advance().unwrap() {}
+}
+
+#[test]
 fn killed_pane_and_server_shutdown_have_distinct_reasons() {
     let scratch = Scratch::new("pstop");
     let mux = Mux::tm(&scratch, "m");
