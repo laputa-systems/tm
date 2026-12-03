@@ -1426,12 +1426,15 @@ impl World {
         let words: Vec<&str> = command.split(' ').collect();
         let target = format!("{session}:");
         let mut open = vec!["new-window", "-d", "-t", &target, "-n", "i", "-P", "-F", "#{pane_id}", "--"];
-        open.extend(parity::SILENT_SHELL);
+        for mux in [&self.pair.tm, &self.pair.reference] {
+            mux.clear_in_pane_ready("history");
+        }
+        open.extend(parity::silent_shell("history"));
         let (opened, _) = self.pair.both("attached", &open)?;
         let pane = String::from_utf8_lossy(&opened.stdout).trim().to_owned();
         let killed = mode == "killed";
         for mux in [&self.pair.tm, &self.pair.reference] {
-            mux.type_in_pane(&pane, &words, killed);
+            mux.type_in_pane(&pane, "history", &words, killed);
         }
         if killed {
             self.pair.both("attached", &["kill-pane", "-t", &pane])?;

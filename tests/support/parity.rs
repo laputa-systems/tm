@@ -9,7 +9,14 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-pub const SILENT_SHELL: [&str; 3] = ["/bin/sh", "-c", "stty -echo; PS1= exec /bin/sh +m"];
+pub fn silent_shell(ready: &str) -> [&str; 4] {
+    [
+        "/bin/sh",
+        "-c",
+        "stty -echo && : > \"$TMPDIR/in-pane-ready-$0\" || exit; PS1= exec /bin/sh +m",
+        ready,
+    ]
+}
 
 static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
 
@@ -147,6 +154,8 @@ impl Mux {
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
             .env_remove("TM_CONFIG")
+            .env_remove("BASH_ENV")
+            .env_remove("ENV")
             .env("HOME", &self.home)
             .env("TMPDIR", &self.root)
             .env("TMUX_TMPDIR", &self.root)
@@ -216,7 +225,21 @@ impl Mux {
         }
     }
 
-    pub fn type_in_pane(&self, pane: &str, words: &[&str], held_until_released: bool) {
+    pub fn clear_in_pane_ready(&self, ready: &str) {
+        match std::fs::remove_file(self.root.join(format!("in-pane-ready-{ready}"))) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove pane readiness marker: {error}"),
+        }
+    }
+
+    pub fn type_in_pane(&self, pane: &str, ready: &str, words: &[&str], held_until_released: bool) {
+        let ready = self.root.join(format!("in-pane-ready-{ready}"));
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !ready.is_file() {
+            assert!(Instant::now() < deadline, "{:?} pane {pane} did not disable echo", self.implementation);
+            std::thread::sleep(Duration::from_millis(15));
+        }
         let quote = |word: &str| format!("'{word}'");
         let mut invocation = vec![quote(&self.binary.to_string_lossy())];
         if let Some(config) = &self.config {
