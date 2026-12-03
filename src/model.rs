@@ -983,9 +983,8 @@ fn resize_parser_to_rect(parser: &mut Parser, rows: u16, cols: u16) -> bool {
         return false;
     }
 
-    let width = cols.min(old_cols.get());
     let bottom_offset = old_rows.get().saturating_sub(rows);
-    let (cursor_row, cursor_col) = screen.cursor_position();
+    let (cursor_row, _) = screen.cursor_position();
     let blank_rows_below_cursor = screen
         .rows(0, old_cols.get())
         .skip(usize::from(cursor_row) + 1)
@@ -994,38 +993,12 @@ fn resize_parser_to_rect(parser: &mut Parser, rows: u16, cols: u16) -> bool {
         .rev()
         .take_while(|row| row.trim().is_empty())
         .count();
-    let keep_from = usize::from(bottom_offset).saturating_sub(blank_rows_below_cursor);
-    let saved_rows = screen
-        .rows_formatted(0, width)
-        .skip(keep_from)
-        .take(usize::from(rows))
-        .collect::<Vec<_>>();
-    let cursor_hidden = screen.hide_cursor();
-    let attributes = screen.attributes_formatted();
-
-    parser.screen_mut().set_size(NonZeroU16::new(rows.max(1)).unwrap(), NonZeroU16::new(cols.max(1)).unwrap());
-
-    let mut redraw = Vec::new();
-    for (row, contents) in saved_rows.into_iter().enumerate() {
-        redraw.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
-        redraw.extend_from_slice(contents.as_bytes());
-        redraw.extend_from_slice(b"\x1b[K");
-    }
-    let mapped_row = usize::from(cursor_row)
-        .saturating_sub(keep_from)
-        .min(usize::from(rows.saturating_sub(1)));
-    let mapped_col = cursor_col.min(cols.saturating_sub(1));
-    redraw.extend_from_slice(
-        format!(
-            "\x1b[{};{}H{}",
-            mapped_row + 1,
-            mapped_col + 1,
-            if cursor_hidden { "\x1b[?25l" } else { "\x1b[?25h" }
-        )
-        .as_bytes(),
+    let keep_from = bottom_offset.saturating_sub(blank_rows_below_cursor as u16);
+    parser.screen_mut().resize_with_visible_rows(
+        NonZeroU16::new(rows.max(1)).unwrap(),
+        NonZeroU16::new(cols.max(1)).unwrap(),
+        keep_from,
     );
-    redraw.extend_from_slice(attributes.as_bytes());
-    parser.process(&redraw);
     true
 }
 
@@ -1087,6 +1060,20 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::Size;
+
+    #[test]
+    fn shrinking_a_pane_preserves_retained_links_and_open_link() {
+        let mut parser = Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(12).unwrap(), 8);
+        parser.process(b"old\r\n\x1b]8;;https://a.test\x07A\x1b]8;;\x07B\r\n\x1b]8;;https://b.test\x07C");
+        assert!(resize_parser_to_rect(&mut parser, 2, 12));
+        let links = parser.screen().row_hyperlinks(0);
+        assert_eq!(links.len(), 1);
+        assert_eq!((links[0].0, links[0].1.as_str()), (0, ";https://a.test"));
+        parser.process(b"D");
+        let links = parser.screen().row_hyperlinks(1);
+        assert_eq!(links.len(), 2);
+        assert_eq!((links[1].0, links[1].1.as_str()), (1, ";https://b.test"));
+    }
 
     #[test]
     fn a_window_never_holds_more_cells_than_one_pane_grid_can_afford() {
