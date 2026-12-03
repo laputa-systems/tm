@@ -361,7 +361,7 @@ impl Row {
                 continue;
             }
             if let Some((_, end)) = tabs.next_if(|(start, _)| *start == column) {
-                if *end <= width {
+                if *end <= width && tab_reaches_standard_stop(column, *end) {
                     contents.extend(core::iter::repeat_n(' ', usize::from(column - next_column)));
                     contents.push('\t');
                     next_column = *end;
@@ -743,6 +743,10 @@ impl Row {
     }
 }
 
+pub(crate) fn tab_reaches_standard_stop(start: u16, end: u16) -> bool {
+    end - start == 8 - start % 8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,7 +765,7 @@ mod tests {
         };
         assert_eq!(copy_text(&row), "A\tB");
         row.insert(0, 1);
-        assert_eq!(copy_text(&row), " A\tB");
+        assert_eq!(copy_text(&row), " A       B");
         row.remove(0..1);
         assert_eq!(copy_text(&row), "A\tB");
         row.get_mut(4).unwrap().set('X', attrs);
