@@ -5,7 +5,7 @@ use vt100::Parser;
 
 use crate::copy_mode::{CopyModeKeys, CopyModeOptions, CopyModeState};
 use crate::pty::Pty;
-use crate::terminal::{self, PaneTerminal, TerminalControl};
+use crate::terminal::{PaneTerminal, TerminalCheckpointV1, TerminalControl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Size {
@@ -600,26 +600,39 @@ pub(crate) struct Pane {
     pub copy_source: Option<CopySource>,
     pub panes_mode: bool,
     pub copy_prompt_history: Vec<Vec<u8>>,
-    pub raw_output: Vec<u8>,
     pub focused: bool,
     pub active_point: u64,
     pub options: HashMap<String, String>,
 }
 
 /// A copy-mode target can display a snapshot from another pane (`copy-mode
-/// -s`). The source is retained as terminal bytes so mode actions can rebuild
-/// an isolated parser without mutating the target pane's live PTY screen.
+/// -s`). Keep the original state so changes to target geometry can restore a
+/// fresh viewport without distorting the frozen source.
 pub(crate) struct CopySource {
-    pub raw_output: Vec<u8>,
-    pub history_floor: usize,
-    pub parser: Option<CopySourceParser>,
+    checkpoint: TerminalCheckpointV1,
+    pub parser: Parser,
 }
 
-pub(crate) struct CopySourceParser {
-    pub rows: u16,
-    pub cols: u16,
-    pub history_limit: usize,
-    pub parser: vt100::Parser,
+impl CopySource {
+    pub(crate) fn new(terminal: &PaneTerminal, size: Size) -> Self {
+        let checkpoint = TerminalCheckpointV1::after_effects(terminal);
+        let parser = Self::restore_at(&checkpoint, size);
+        Self { checkpoint, parser }
+    }
+
+    fn restore_at(checkpoint: &TerminalCheckpointV1, size: Size) -> Parser {
+        let mut terminal = checkpoint.restore();
+        terminal.apply_control(TerminalControl::Resize(size));
+        terminal.parser.screen_mut().set_scrollback(0);
+        terminal.parser
+    }
+
+    fn resize(&mut self, size: Size) {
+        let (rows, cols) = self.parser.screen().size();
+        if (rows.get(), cols.get()) != (size.rows(), size.cols()) {
+            self.parser = Self::restore_at(&self.checkpoint, size);
+        }
+    }
 }
 
 impl Pane {
@@ -653,7 +666,6 @@ impl Pane {
             copy_source: None,
             panes_mode: false,
             copy_prompt_history: Vec::new(),
-            raw_output: Vec::new(),
             focused: false,
             active_point: 0,
             options: HashMap::new(),
@@ -676,34 +688,20 @@ impl Pane {
         options: CopyModeOptions<'_>,
         prompt_history: &[Vec<u8>],
         mut source: Option<CopySource>,
-        history_limit: usize,
     ) {
-        let source_history_floor = source
-            .as_ref()
-            .map_or(options.history_floor, |source| source.history_floor);
-        let mut source_parser = source
-            .as_ref()
-            .map(|_| Parser::new(NonZeroU16::new(self.rect.rows.max(1)).unwrap(), NonZeroU16::new(self.rect.cols.max(1)).unwrap(), history_limit));
-        if let (Some(parser), Some(source)) = (source_parser.as_mut(), &source) {
-            terminal::replay(parser, &source.raw_output);
-        }
-        let parser = source_parser
-            .as_mut()
-            .map_or(&mut self.terminal.parser, |parser| parser);
         let mut options = options;
-        options.history_floor = source_history_floor;
+        if let Some(source) = &source {
+            options.history_floor = source.checkpoint.history_floor();
+        }
+        let parser = source
+            .as_mut()
+            .map_or(&mut self.terminal.parser, |source| &mut source.parser);
         self.copy_mode = Some(CopyModeState::new(
             parser,
             options,
         ));
-        if let (Some(source), Some(mut parser)) = (&mut source, source_parser) {
-            parser.screen_mut().set_scrollback(0);
-            source.parser = Some(CopySourceParser {
-                rows: self.rect.rows.max(1),
-                cols: self.rect.cols.max(1),
-                history_limit,
-                parser,
-            });
+        if let Some(source) = &mut source {
+            source.parser.screen_mut().set_scrollback(0);
         }
         self.copy_source = source;
         if let Some(mode) = self.copy_mode.as_mut() {
@@ -712,9 +710,7 @@ impl Pane {
     }
 
     pub(crate) fn linked_clone(&self) -> Self {
-        let mut terminal = PaneTerminal::new(Size::new(self.rect.cols, self.rect.rows), 10_000);
-        terminal::replay(&mut terminal.parser, &self.raw_output);
-        terminal.history_floor = self.terminal.history_floor;
+        let terminal = TerminalCheckpointV1::after_effects(&self.terminal).into_terminal();
         Self {
             id: self.id,
             index: self.index,
@@ -732,12 +728,27 @@ impl Pane {
             copy_source: None,
             panes_mode: false,
             copy_prompt_history: self.copy_prompt_history.clone(),
-            raw_output: self.raw_output.clone(),
             focused: self.focused,
             active_point: self.active_point,
             options: self.options.clone(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn linked_clone_keeps_terminal_continuation_without_sharing_parser() {
+    let mut pane = Pane::empty(1, 0, Size::new(20, 4)).unwrap();
+    pane.terminal.feed(b"primary\x1b[?1049h\x1b[?1004h\x1b(");
+    let mut alias = pane.linked_clone();
+    assert!(alias.terminal.output_state.focus_events());
+    alias.terminal.feed(b"BX\x1b[?1049lZ");
+    pane.terminal.feed(b"BY\x1b[?1049lZ");
+    assert_eq!(pane.terminal.parser.screen().contents(), "primaryZ");
+    assert_eq!(alias.terminal.parser.screen().contents(), "primaryZ");
+    alias.terminal.feed(b"\x1b[?47h");
+    assert_eq!(alias.terminal.parser.screen().contents(), "X");
+    assert!(!pane.terminal.parser.screen().alternate_screen());
 }
 
 pub(crate) struct Window {
@@ -827,10 +838,14 @@ impl Window {
                         rows: self.size.rows,
                     };
                 }
-                pane.terminal.apply_control(TerminalControl::Resize(Size::new(
+                let size = Size::new(
                     pane.rect.cols.max(1),
                     pane.rect.rows.max(1),
-                )));
+                );
+                pane.terminal.apply_control(TerminalControl::Resize(size));
+                if let Some(source) = &mut pane.copy_source {
+                    source.resize(size);
+                }
             }
         }
     }

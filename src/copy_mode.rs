@@ -2324,6 +2324,7 @@ fn parser_history_len(parser: &Parser) -> usize {
     parser.screen().scrollback_len()
 }
 
+#[cfg(test)]
 pub(crate) fn history_rows(parser: &mut Parser) -> (Vec<String>, Vec<String>) {
     let saved = parser.screen().scrollback();
     let (rows, cols) = parser.screen().size();

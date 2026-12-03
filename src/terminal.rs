@@ -8,6 +8,9 @@ use rustix::termios::{
 };
 use vt100::Parser;
 
+mod checkpoint;
+pub(crate) use checkpoint::TerminalCheckpointV1;
+
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
 const MAX_CONTROL_SEQUENCE_BYTES: usize = 4096;
 
@@ -24,6 +27,18 @@ pub(crate) enum TerminalControl {
 }
 
 impl PaneTerminal {
+    pub(crate) fn fork(&self) -> Self {
+        let mut output_state = self.output_state.clone();
+        output_state.take_audible_bell();
+        output_state.take_query_replies();
+        output_state.take_metadata();
+        Self {
+            parser: self.parser.fork(),
+            output_state,
+            history_floor: self.history_floor,
+        }
+    }
+
     pub(crate) fn new(size: Size, history_limit: usize) -> Self {
         Self {
             parser: Parser::new(
@@ -188,14 +203,6 @@ impl OutputState {
         self.extended_keys
     }
 
-    pub(crate) fn wrap_enabled(&self) -> bool {
-        self.wrap
-    }
-
-    pub(crate) fn pending(&self) -> &[u8] {
-        &self.pending
-    }
-
     pub(crate) fn take_query_replies(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.query_replies)
     }
@@ -211,7 +218,8 @@ impl OutputState {
         self.audible_bell = false;
     }
 
-    pub(crate) fn finish(&mut self, parser: &mut Parser) {
+    #[cfg(test)]
+    fn finish(&mut self, parser: &mut Parser) {
         let pending = std::mem::take(&mut self.pending);
         if !pending.is_empty() {
             parser.process(&pending);
@@ -221,7 +229,8 @@ impl OutputState {
 
 /// Replay a retained PTY stream into a fresh parser using the same terminal
 /// normalization as the live pane reader.
-pub(crate) fn replay(parser: &mut Parser, bytes: &[u8]) {
+#[cfg(test)]
+fn replay(parser: &mut Parser, bytes: &[u8]) {
     let mut state = OutputState::default();
     state.process(parser, bytes);
     state.finish(parser);
