@@ -144,6 +144,31 @@ impl Screen {
             .set_size(crate::grid::Size { rows, cols }, |_| {});
     }
 
+    /// Resizes without callbacks, keeping visible rows starting at
+    /// `first_row` at the top of the active grid and remapping the cursor.
+    pub fn resize_with_visible_rows(
+        &mut self,
+        rows: core::num::NonZeroU16,
+        cols: core::num::NonZeroU16,
+        first_row: u16,
+    ) {
+        let mut cursor = self.grid().pos();
+        let saved = self.grid().visible_rows()
+            .skip(usize::from(first_row))
+            .take(usize::from(rows.get()))
+            .cloned()
+            .collect::<alloc::vec::Vec<_>>();
+        self.set_size(rows, cols);
+        let grid = self.grid_mut();
+        for (target, mut source) in grid.drawing_rows_mut().zip(saved) {
+            source.resize(cols.get(), crate::Cell::new());
+            *target = source;
+        }
+        cursor.row = cursor.row.saturating_sub(first_row).min(rows.get() - 1);
+        cursor.col = cursor.col.min(cols.get() - 1);
+        grid.set_pos(cursor);
+    }
+
     /// Returns the current size of the terminal.
     ///
     /// The return value will be (rows, cols).
