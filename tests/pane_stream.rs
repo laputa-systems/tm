@@ -332,3 +332,20 @@ fn killed_pane_and_server_shutdown_have_distinct_reasons() {
     let shutdown = survivor.advance().unwrap_err();
     assert_eq!(shutdown.get_ref().and_then(|error| error.downcast_ref()), Some(&Termination::ServerShutdown));
 }
+
+#[test]
+fn normal_last_pane_exit_delivers_final_output_and_drained_end() {
+    let scratch = Scratch::new("pdrain");
+    let mux = Mux::tm(&scratch, "m");
+    mux.ok(&[
+        "new-session", "-d", "-s", "S", "--", "sh", "-c",
+        "printf 'READY\\n'; read -r input; printf 'DRAINED_TAIL\\n'",
+    ]);
+    assert!(mux.capture_until("S", "READY", WAIT).contains("READY"));
+    let pane = mux.body(&["display-message", "-p", "-t", "S", "#{pane_id}"])
+        .strip_prefix('%').unwrap().parse().unwrap();
+    let mut observer = Observer::connect(mux.socket(), pane, WAIT).unwrap();
+    mux.ok(&["send-keys", "-t", "S", "go", "Enter"]);
+    advance_until(&mut observer, "DRAINED_TAIL");
+    while observer.advance().unwrap() {}
+}
