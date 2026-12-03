@@ -3216,6 +3216,23 @@ mod display {
     }
 
     #[test]
+    fn display_message_preserves_trailing_percent() {
+        let scratch = Scratch::new("display_percent");
+        let mux = Mux::tm(&scratch, "t");
+        mux.ok(&["new-session", "-d", "-s", "S", "--", "sleep", "300"]);
+        for (format, expected) in [
+            ("%", "%"),
+            ("prefix%", "prefix%"),
+            ("%%", "%"),
+            ("%%%", "%%"),
+            ("%%Y%", "%Y%"),
+            ("%n%", "\n%"),
+        ] {
+            assert_eq!(mux.ok(&["display-message", "-p", format]), format!("{expected}\n"));
+        }
+    }
+
+    #[test]
     fn display_display_message_default_template_matches_the_reference() {
         let pair = Pair::new("displaydefault");
         pair.start("S");

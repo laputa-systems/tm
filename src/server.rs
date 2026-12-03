@@ -13401,7 +13401,9 @@ fn format_regex_replace(
 }
 
 fn format_strftime(timestamp: i64, format: &str) -> String {
-    let Ok(format) = CString::new(format) else {
+    let trailing_percents = format.bytes().rev().take_while(|byte| *byte == b'%').count();
+    let terminated = (trailing_percents % 2 != 0).then(|| format!("{format}%"));
+    let Ok(format) = CString::new(terminated.as_deref().unwrap_or(format)) else {
         return String::new();
     };
     let mut broken_down = unsafe { std::mem::zeroed::<libc::tm>() };
