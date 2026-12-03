@@ -332,6 +332,7 @@ impl Grid {
             let mut tabs = source.tabs().iter().peekable();
             let cells = source.as_cells();
             let content_end = cells.iter().rposition(|cell| !cell.is_default()).map_or(0, |i| i + 1);
+            let text_end = cells.iter().rposition(|cell| cell.has_contents()).map_or(0, |i| i + 1);
             let tab_end = source.tabs().last().map_or(0, |&(_, end)| usize::from(end));
             let end = content_end.max(tab_end).max(usize::from(source_cursor.unwrap_or(0)).min(cells.len()));
             let mut start = 0;
@@ -361,7 +362,9 @@ impl Grid {
                 }
                 if preserve_tab {
                     row.tab(col, col + placed);
-                } else if start < expanded_tab_end {
+                } else if start < expanded_tab_end
+                    || (start < text_end.max(tab_end) && !cell.has_contents())
+                {
                     row.get_mut(col).unwrap().set(' ', *cell.attrs());
                 } else {
                     *row.get_mut(col).unwrap() = cell.clone();

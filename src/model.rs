@@ -867,6 +867,87 @@ fn frozen_copy_resize_keeps_selection_on_the_same_text() {
     assert_eq!(read_selection(mode, copy).as_deref(), Some("match"));
 }
 
+#[cfg(test)]
+fn assert_frozen_selection_survives_resize(
+    input: &str,
+    source_width: u16,
+    widths: &[u16],
+    anchor: (usize, usize),
+    cursor: (usize, usize),
+    select_line: bool,
+    expected: &str,
+) {
+    use crate::copy_mode::{CopyAction, CopyPosition};
+
+    for keys in [CopyModeKeys::Emacs, CopyModeKeys::Vi] {
+        let size = Size::new(source_width, 3);
+        let mut source = PaneTerminal::new(size, 16);
+        source.feed(input.as_bytes());
+        let mut copy = CopySource::new(&source, size);
+        let mut mode = CopyModeState::new(&mut copy.parser, CopyModeOptions {
+            keys,
+            exit_on_scroll: false,
+            hide_position: false,
+            wrap_search: true,
+            word_separators: "",
+            history_floor: 0,
+        });
+        mode.cursor = CopyPosition { row: cursor.0, col: cursor.1 };
+        if select_line {
+            mode.execute(&mut copy.parser, CopyAction::SelectLine, 1);
+        } else {
+            mode.anchor = Some(CopyPosition { row: anchor.0, col: anchor.1 });
+            if keys == CopyModeKeys::Vi {
+                mode.cursor.col -= 1;
+            }
+        }
+        let selection = |mode: &mut CopyModeState, copy: &mut CopySource| {
+            mode.execute(&mut copy.parser, CopyAction::CopySelectionNoClear, 1)
+                .copied.map(|text| {
+                    let mut expanded = String::new();
+                    for unit in crate::cells::display_units(&text) {
+                        if unit == "\t" {
+                            let col = crate::cells::display_width(&expanded);
+                            expanded.extend(std::iter::repeat_n(' ', crate::cells::char_width('\t', col)));
+                        } else {
+                            expanded.push_str(unit);
+                        }
+                    }
+                    expanded
+                })
+        };
+        assert_eq!(selection(&mut mode, &mut copy).as_deref(), Some(expected));
+        for (index, &width) in widths.iter().chain(&[source_width]).enumerate() {
+            copy.resize(Size::new(width, 4 + index as u16 % 2), &mut mode);
+            assert_eq!(selection(&mut mode, &mut copy).as_deref(), Some(expected), "{keys:?}, width {width}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_selection_resize_preserves_combining_text() {
+    assert_frozen_selection_survives_resize("e\u{301}xyz", 4, &[4], (0, 0), (0, 5), false, "e\u{301}xyz");
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_selection_resize_preserves_emoji_boundaries() {
+    assert_frozen_selection_survives_resize("abc❤️Ztail", 5, &[12, 7, 10], (1, 0), (1, 1), false, "Z");
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_selection_resize_does_not_extend_line_selection() {
+    assert_frozen_selection_survives_resize("abcdefgh", 4, &[8, 5, 2], (0, 0), (0, 0), true, "abcd");
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_selection_resize_preserves_tabs_and_blank_cells_inside_a_line() {
+    assert_frozen_selection_survives_resize("ab\tcd\x1b[3CX", 16, &[6, 9, 7], (0, 0), (0, 9), false, "ab      cd   X");
+}
+
 pub(crate) struct Window {
     pub id: u64,
     pub index: u32,

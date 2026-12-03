@@ -159,6 +159,7 @@ pub(crate) enum SelectionMode {
     Char,
     Word,
     Line,
+    ReflowedLine,
 }
 
 pub(crate) const DEFAULT_WORD_SEPARATORS: &str = "!\"#$%&'()*+,-./:;<=>?@[\\]^`{|}~";
@@ -1101,7 +1102,7 @@ impl CopyModeState {
         match self.selection_mode {
             SelectionMode::Char => "char",
             SelectionMode::Word => "word",
-            SelectionMode::Line => "line",
+            SelectionMode::Line | SelectionMode::ReflowedLine => "line",
         }
     }
 
@@ -1177,6 +1178,19 @@ impl CopyModeState {
         origin: (usize, usize),
     ) {
         let mut previous = CopyLines::new(previous, self.history_floor);
+        if self.selection_mode == SelectionMode::Line
+            && previous.parser.screen().size().1 != parser.screen().size().1
+            && let Some(anchor) = &mut self.anchor
+        {
+            let (start, end) = if anchor.row <= self.cursor.row {
+                (anchor, &mut self.cursor)
+            } else {
+                (&mut self.cursor, anchor)
+            };
+            start.col = 0;
+            end.col = previous.line(end.row).chars().count();
+            self.selection_mode = SelectionMode::ReflowedLine;
+        }
         let previous_starts = previous.logical_row_starts(previous_origin);
         let mut next = CopyLines::new(parser, history_floor);
         let next_starts = next.logical_row_starts(origin);
@@ -1308,6 +1322,9 @@ impl CopyModeState {
         }
         match self.selection_mode {
             SelectionMode::Line => true,
+            SelectionMode::ReflowedLine => {
+                (row > start.row || col >= start.col) && (row < end.row || col < end.col)
+            }
             SelectionMode::Word | SelectionMode::Char if self.rectangle => {
                 col >= start.col.min(end.col) && col <= start.col.max(end.col)
             }
@@ -2016,7 +2033,6 @@ impl CopyModeState {
     }
 
     fn keep_cursor_visible(&mut self, parser: &mut Parser) {
-        let (_, cols) = parser.screen().size();
         let rows = usize::from(parser.screen().size().0.get());
         let total = self.total_rows(parser);
         let max_scroll = self.max_scroll(parser);
@@ -2034,7 +2050,6 @@ impl CopyModeState {
                 .saturating_sub(rows.saturating_add(desired_start))
                 .min(max_scroll);
         }
-        self.cursor.col = self.cursor.col.min(usize::from(cols.get()));
     }
 
     fn move_to_viewport_line(&mut self, parser: &mut Parser, line: usize) {
@@ -2325,7 +2340,7 @@ impl CopyModeState {
             }
             return Some(output);
         }
-        if self.rectangle {
+        if self.rectangle && self.selection_mode != SelectionMode::ReflowedLine {
             let from = start.col.min(end.col);
             let to = start.col.max(end.col).saturating_add(1);
             for row in start.row..=end_row {
@@ -2345,7 +2360,9 @@ impl CopyModeState {
             let line = self.row_text(parser, row).unwrap_or_default();
             let from = if row == start.row { start.col } else { 0 };
             let to = if row == end.row {
-                if reversed && end.col == 0 {
+                if self.selection_mode == SelectionMode::ReflowedLine {
+                    end.col
+                } else if reversed && end.col == 0 {
                     line.chars().count()
                 } else if self.keys == CopyModeKeys::Vi {
                     end.col.saturating_add(1)
