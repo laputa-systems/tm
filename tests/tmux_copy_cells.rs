@@ -124,6 +124,33 @@ fn narrow_resize_keeps_wide_and_combining_cells_aligned() {
 }
 
 #[test]
+fn resizing_a_frozen_copy_view_clears_selection_and_preserves_cursor() {
+    let scratch = Scratch::new("copy-resize-selection");
+    let tm = Mux::tm(&scratch, "tm");
+    let reference = Mux::reference(&scratch, "reference");
+    for mux in [&reference, &tm] {
+        mux.ok(&[
+            "new-session", "-d", "-s", "S", "-x", "80", "-y", "8", "--", "sh", "-c",
+            "printf 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\nREADY\n'; sleep 30",
+        ]);
+        assert!(mux.capture_until("S:1.0", "READY", Duration::from_secs(5)).contains("READY"));
+        mux.ok(&["split-window", "-dh", "-t", "S:1.0", "--", "sleep", "30"]);
+        let target = "S:1.1";
+        mux.ok(&["copy-mode", "-s", "S:1.0", "-t", target]);
+        for action in ["history-top", "begin-selection"] {
+            mux.ok(&["send-keys", "-t", target, "-X", action]);
+        }
+        mux.ok(&["send-keys", "-t", target, "-X", "-N", "29", "cursor-right"]);
+        let state = || mux.body(&[
+            "display-message", "-p", "-t", target, "#{selection_present}:#{copy_cursor_x}",
+        ]);
+        assert_eq!(state(), "1:29");
+        mux.ok(&["resize-pane", "-t", target, "-x", "24"]);
+        assert_eq!(state(), "0:5");
+    }
+}
+
+#[test]
 fn emacs_copy_actions_move_search_and_copy_with_the_cell_model() {
     let scratch = Scratch::new("copy-emacs");
     let tm = Mux::tm(&scratch, "tm");

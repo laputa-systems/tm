@@ -834,145 +834,64 @@ fn frozen_copy_source_preserves_spacing_of_a_tab_split_by_wrap() {
 
 #[cfg(test)]
 #[test]
-fn frozen_copy_resize_keeps_selection_on_the_same_text() {
+fn frozen_copy_resize_keeps_the_logical_cursor_and_clears_selection() {
     use crate::copy_mode::{CopyAction, CopyPosition};
 
-    let size = Size::new(18, 3);
-    let mut source = PaneTerminal::new(size, 16);
-    source.feed(b"abcdefghij\r\nmatch\r\nother");
-    let mut pane = Pane::empty(1, 0, size).unwrap();
-    pane.enter_copy_mode(
-        CopyModeOptions {
+    for (input, source_width, widths, row, col, expected) in [
+        ("abcdefghij\r\nmatch", 18, &[5, 8][..], 1, 3, Some('c')),
+        ("e\u{301}xyz", 4, &[4, 8][..], 0, 5, None),
+        ("abc❤️Ztail", 5, &[12, 7, 10][..], 1, 0, Some('Z')),
+        ("ab\tcd\x1b[3CX", 16, &[6, 9, 7][..], 0, 8, Some('X')),
+    ] {
+        let size = Size::new(source_width, 3);
+        let mut source = PaneTerminal::new(size, 16);
+        source.feed(input.as_bytes());
+        let mut copy = CopySource::new(&source, size);
+        let mut mode = CopyModeState::new(&mut copy.parser, CopyModeOptions {
             keys: CopyModeKeys::Emacs,
             exit_on_scroll: false,
             hide_position: false,
             wrap_search: true,
             word_separators: "",
             history_floor: 0,
-        },
-        &[],
-        Some(CopySource::new(&source, size)),
-    );
-    let copy = pane.copy_source.as_mut().unwrap();
-    let mode = pane.copy_mode.as_mut().unwrap();
-    mode.anchor = Some(CopyPosition { row: 1, col: 0 });
-    mode.cursor = CopyPosition { row: 1, col: 5 };
-    let read_selection = |mode: &mut CopyModeState, copy: &mut CopySource| {
-        mode.execute(&mut copy.parser, CopyAction::CopySelectionNoClear, 1).copied
-    };
-    assert_eq!(read_selection(mode, copy).as_deref(), Some("match"));
-    copy.resize(Size::new(5, 3), mode);
-    assert_eq!(read_selection(mode, copy).as_deref(), Some("match"));
-    copy.resize(size, mode);
-    assert_eq!(read_selection(mode, copy).as_deref(), Some("match"));
-}
-
-#[cfg(test)]
-fn assert_frozen_selection_survives_resize(
-    input: &str,
-    source_width: u16,
-    widths: &[u16],
-    anchor: (usize, usize),
-    cursor: (usize, usize),
-    line_selection: Option<(usize, bool)>,
-    expected: &str,
-) {
-    use crate::copy_mode::{CopyAction, CopyPosition};
-
-    for keys in [CopyModeKeys::Emacs, CopyModeKeys::Vi] {
-        let size = Size::new(source_width, 3);
-        let mut source = PaneTerminal::new(size, 16);
-        source.feed(input.as_bytes());
-        let mut copy = CopySource::new(&source, size);
-        let mut mode = CopyModeState::new(&mut copy.parser, CopyModeOptions {
-            keys,
-            exit_on_scroll: false,
-            hide_position: false,
-            wrap_search: true,
-            word_separators: "",
-            history_floor: 0,
         });
-        mode.cursor = CopyPosition { row: cursor.0, col: cursor.1 };
-        if let Some((count, _)) = line_selection {
-            mode.execute(&mut copy.parser, CopyAction::SelectLine, count);
-        } else {
-            mode.anchor = Some(CopyPosition { row: anchor.0, col: anchor.1 });
-            if keys == CopyModeKeys::Vi {
-                mode.cursor.col -= 1;
+        let character_at_cursor = |mode: &CopyModeState, copy: &CopySource| {
+            let text = copy.parser.screen().retained_row_copy_text(mode.cursor.row).unwrap();
+            if expected.is_none() {
+                assert_eq!(mode.cursor.col, text.chars().count());
             }
-        }
-        let selection = |mode: &mut CopyModeState, copy: &mut CopySource| {
-            mode.execute(&mut copy.parser, CopyAction::CopySelectionNoClear, 1)
-                .copied.map(|text| {
-                    let mut expanded = String::new();
-                    for unit in crate::cells::display_units(&text) {
-                        if unit == "\t" {
-                            let col = crate::cells::display_width(&expanded);
-                            expanded.extend(std::iter::repeat_n(' ', crate::cells::char_width('\t', col)));
-                        } else {
-                            expanded.push_str(unit);
-                        }
-                    }
-                    expanded
-                })
+            text.chars().nth(mode.cursor.col)
         };
-        assert_eq!(selection(&mut mode, &mut copy).as_deref(), Some(expected));
+        mode.cursor = CopyPosition { row, col };
+        assert_eq!(character_at_cursor(&mode, &copy), expected);
         for (index, &width) in widths.iter().chain(&[source_width]).enumerate() {
+            let cursor = mode.cursor;
+            mode.execute(&mut copy.parser, CopyAction::SelectLine, 1);
+            mode.cursor = cursor;
+            assert!(mode.selection_present());
             copy.resize(Size::new(width, 4 + index as u16 % 2), &mut mode);
-            assert_eq!(selection(&mut mode, &mut copy).as_deref(), Some(expected), "{keys:?}, width {width}");
-            if line_selection.is_some_and(|(_, move_left)| move_left) {
-                mode.execute(&mut copy.parser, CopyAction::CursorLeft, 1);
-                assert_eq!(selection(&mut mode, &mut copy).as_deref(), Some(expected), "{keys:?}, width {width}, after left");
-            }
-            if line_selection.is_some() {
-                let screen = copy.parser.screen();
-                let mut highlighted = String::new();
-                for row in 0..screen.scrollback_len() + usize::from(screen.size().0.get()) {
-                    let line = screen.retained_row_copy_text(row).unwrap();
-                    highlighted.extend(line.chars().enumerate().filter_map(|(col, ch)| {
-                        mode.cell_selected(row, col).then_some(ch)
-                    }));
-                }
-                assert_eq!(highlighted, expected.replace('\n', ""), "{keys:?}, width {width}");
-            }
+            assert_eq!(character_at_cursor(&mode, &copy), expected, "width {width}");
+            assert!(!mode.selection_present());
+            assert!(!mode.selection_is_active());
+            assert_eq!(mode.selection_mode_name(), "char");
+            assert_eq!(mode.execute(&mut copy.parser, CopyAction::CopySelectionNoClear, 1).copied, None);
         }
     }
 }
 
 #[cfg(test)]
 #[test]
-fn frozen_selection_resize_preserves_combining_text() {
-    assert_frozen_selection_survives_resize("e\u{301}xyz", 4, &[4], (0, 0), (0, 5), None, "e\u{301}xyz");
-}
-
-#[cfg(test)]
-#[test]
-fn frozen_selection_resize_preserves_emoji_boundaries() {
-    assert_frozen_selection_survives_resize("abc❤️Ztail", 5, &[12, 7, 10], (1, 0), (1, 1), None, "Z");
-}
-
-#[cfg(test)]
-#[test]
-fn frozen_selection_resize_does_not_extend_line_selection() {
-    assert_frozen_selection_survives_resize("abcdefgh", 4, &[8, 5, 2], (0, 0), (0, 0), Some((1, false)), "abcd");
-}
-
-#[cfg(test)]
-#[test]
-fn frozen_selection_resize_preserves_tabs_and_blank_cells_inside_a_line() {
-    assert_frozen_selection_survives_resize("ab\tcd\x1b[3CX", 16, &[6, 9, 7], (0, 0), (0, 9), None, "ab      cd   X");
-}
-
-#[cfg(test)]
-#[test]
-fn frozen_line_selection_resize_preserves_soft_row_newlines() {
-    assert_frozen_selection_survives_resize("ab界界cd", 4, &[5, 8, 6], (0, 0), (0, 0), Some((2, false)), "ab界\n界cd");
-}
-
-#[cfg(test)]
-#[test]
-fn frozen_line_selection_resize_ignores_horizontal_cursor_motion() {
-    assert_frozen_selection_survives_resize("abcdefgh", 4, &[8, 5], (0, 0), (0, 0), Some((1, true)), "abcd");
+fn frozen_copy_reflow_preserves_interior_blank_cells_at_wraps() {
+    let mut source = PaneTerminal::new(Size::new(16, 3), 16);
+    source.feed(b"ab\tcd\x1b[3CX");
+    for width in [6, 7, 9] {
+        let copy = CopySource::new(&source, Size::new(width, 4));
+        let screen = copy.parser.screen();
+        let text: String = (0..screen.scrollback_len() + usize::from(screen.size().0.get()))
+            .map(|row| screen.retained_row_copy_text(row).unwrap())
+            .collect();
+        assert_eq!(text.replace('\t', "      "), "ab      cd   X", "width {width}");
+    }
 }
 
 pub(crate) struct Window {
