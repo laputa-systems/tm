@@ -13113,39 +13113,38 @@ fn modifier_parts(body: &str, prefix: &str) -> Option<(String, String)> {
     Some((unescape_format(modifier), value.to_owned()))
 }
 
-fn format_char_width(character: char, current: usize) -> usize {
-    crate::cells::char_width(character, current)
-}
-
 fn format_display_width(value: &str) -> usize {
-    crate::cells::display_width(value)
+    crate::cells::display_units(value).fold(0, |width, unit| {
+        width.saturating_add(crate::cells::display_unit_width(unit, width))
+    })
 }
 
 fn take_display_width(value: &str, limit: usize, from_end: bool) -> String {
     if from_end {
-        let mut output = String::new();
+        let units: Vec<_> = crate::cells::display_units(value).collect();
         let mut width = 0;
-        for character in value.chars().rev() {
-            let character_width = format_char_width(character, width);
-            if width + character_width > limit {
+        let mut start = value.len();
+        for unit in units.into_iter().rev() {
+            let unit_width = crate::cells::display_unit_width(unit, width);
+            if width + unit_width > limit {
                 break;
             }
-            width += character_width;
-            output.insert(0, character);
+            width += unit_width;
+            start -= unit.len();
         }
-        output
+        value[start..].to_owned()
     } else {
-        let mut output = String::new();
         let mut width = 0;
-        for character in value.chars() {
-            let character_width = format_char_width(character, width);
-            if width + character_width > limit {
+        let mut end = 0;
+        for unit in crate::cells::display_units(value) {
+            let unit_width = crate::cells::display_unit_width(unit, width);
+            if width + unit_width > limit {
                 break;
             }
-            width += character_width;
-            output.push(character);
+            width += unit_width;
+            end += unit.len();
         }
-        output
+        value[..end].to_owned()
     }
 }
 
@@ -15737,6 +15736,22 @@ mod tests {
         assert_eq!(screen.screen().cell(0, 1).unwrap().contents(), "B");
         assert!(screen.screen().cell(0, 1).unwrap().inverse());
         assert!(!screen.screen().cell(0, 2).unwrap().inverse());
+    }
+
+    #[test]
+    fn emoji_top_status_delta_leaves_the_pane_intact() {
+        let mut fixture = RenderBenchmark::new(40, 8, 1);
+        let state = &mut fixture.state;
+        state.set_global_option("status-position", "top").unwrap();
+        let mut screen = Parser::new(NonZeroU16::new(8).unwrap(), NonZeroU16::new(40).unwrap(), 0);
+        screen.process(&fixture.render_delta_frame());
+        let before = screen.screen().rows(0, 40).nth(1).unwrap();
+        assert!(before.starts_with("render benchmark"));
+        fixture.state.set_global_option("status-left", "❤️").unwrap();
+        screen.process(&fixture.render_delta_frame());
+        assert_eq!(screen.screen().cell(0, 0).unwrap().contents(), "❤️");
+        assert!(screen.screen().cell(0, 1).unwrap().is_wide_continuation());
+        assert_eq!(screen.screen().rows(0, 40).nth(1).unwrap(), before);
     }
 
     #[test]
