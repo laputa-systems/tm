@@ -17,6 +17,12 @@ impl TerminalCheckpointV1 {
         }
     }
 
+    pub(crate) fn observation_at_cut(terminal: &PaneTerminal, cut: CheckpointCut, history_limit: usize) -> Self {
+        let mut checkpoint = Self::at_cut(terminal, cut);
+        checkpoint.terminal.limit_replica_history(history_limit);
+        checkpoint
+    }
+
     pub(crate) fn retained_bytes(terminal: &PaneTerminal, limit: usize) -> Option<usize> {
         let sidecar = Self::sidecar_bytes(terminal);
         let parser = terminal.parser.retained_bytes(limit.checked_sub(sidecar)?)?;

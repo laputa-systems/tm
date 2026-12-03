@@ -32,9 +32,25 @@ pub enum Scrollback {
 }
 
 impl Grid {
-    pub(crate) fn retained_width(&self) -> u16 {
-        self.scrollback.iter().flat_map(|history| &history.rows)
-            .map(crate::row::Row::cols).max().unwrap_or(0).max(self.size.cols())
+    pub(crate) fn history_fits_width(&self) -> bool {
+        self.scrollback.iter().all(|history| history.rows.iter().all(|row| row.cols() <= self.size.cols()))
+    }
+
+    pub(crate) fn limit_scrollback(&mut self, capacity: usize) {
+        if let Some(history) = &mut self.scrollback {
+            history.capacity = capacity;
+            let excess = history.rows.len().saturating_sub(capacity);
+            history.rows.drain(..excess);
+            if history.rows.capacity() > capacity {
+                history.rows.shrink_to_fit();
+            }
+            history.offset = history.offset.min(history.rows.len());
+            for row in &mut history.rows {
+                if row.cols() > self.size.cols() {
+                    row.resize(self.size.cols(), crate::Cell::new());
+                }
+            }
+        }
     }
 
     pub(crate) fn bound_metadata(&mut self, mut intern: impl FnMut(alloc::sync::Arc<String>) -> Option<alloc::sync::Arc<String>>) {
@@ -218,6 +234,9 @@ impl Grid {
             let num_pushed = diff.saturating_sub(num_excess_bottom);
             self.scroll_up(num_pushed, on_row);
             self.rows.truncate(size.rows().into());
+            if self.replica {
+                self.rows.shrink_to_fit();
+            }
             num_pushed
         } else if let Some(scrollback) = &mut self.scrollback {
             let num_pulled = u16::try_from(scrollback.unbounded_len)

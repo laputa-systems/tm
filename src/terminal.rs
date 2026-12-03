@@ -64,10 +64,31 @@ impl PaneTerminal {
         Parser::replica_capacity(usize::from(cols), usize::from(rows), history, SCRATCH, REPLICA_BUDGET)
     }
 
-    pub(crate) fn replica_geometry(&self) -> (u16, u16, usize) {
+    pub(crate) fn replica_size(&self) -> Size {
         let screen = self.parser.screen();
-        let (rows, _) = screen.size();
-        (screen.retained_width(), rows.get(), screen.primary_scrollback_capacity())
+        let (rows, cols) = screen.size();
+        Size::new(cols.get(), rows.get())
+    }
+
+    pub(crate) fn replica_history_limit(size: Size, requested: usize) -> Option<usize> {
+        let (cols, rows) = (size.cols(), size.rows());
+        Self::replica_capacity(cols, rows, 0)?;
+        let (mut low, mut high) = (0, requested.min(REPLICA_BUDGET));
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if Self::replica_capacity(cols, rows, mid).is_some() {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        Some(low)
+    }
+
+    pub(crate) fn limit_replica_history(&mut self, limit: usize) {
+        let screen = self.parser.screen_mut();
+        screen.limit_primary_scrollback(limit);
+        self.history_floor = self.history_floor.min(screen.scrollback_len());
     }
 
     pub(crate) fn apply_control(&mut self, control: TerminalControl) {

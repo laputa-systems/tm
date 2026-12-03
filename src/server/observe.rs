@@ -57,12 +57,10 @@ fn deliver(stream: &mut UnixStream, shared: &SharedState, gate: &ShutdownGate, r
             if let Some(pane) = state.find_pane(request.pane)
                 && !pane.dead && !pane.pty.is_shared()
                 && (pane.copy_mode.is_none() || pane.copy_source.is_some())
+                && PaneTerminal::replica_history_limit(pane.terminal.replica_size(), 0).is_none()
             {
-                let (cols, rows, history) = pane.terminal.replica_geometry();
-                if PaneTerminal::replica_capacity(cols, rows, history).is_none() {
-                    budget_cut = pane.pty.with_stream(|sequencer| sequencer.cut());
-                    return Err(Refusal::Budget);
-                }
+                budget_cut = pane.pty.with_stream(|sequencer| sequencer.cut());
+                return Err(Refusal::Budget);
             }
             let (subscription, snapshot) = state.observe_snapshot(request.pane)?;
             let cursor = Cursor { daemon, backend: request.backend, cut: snapshot.cut() };
@@ -84,7 +82,7 @@ fn deliver(stream: &mut UnixStream, shared: &SharedState, gate: &ShutdownGate, r
     subscription.set_wake(wake_writer);
     let delivered = cursor.cut;
     if let Some(snapshot) = snapshot {
-        observation::write(stream, Message::SnapshotBegin(cursor))?;
+        observation::write(stream, Message::SnapshotBegin(cursor, snapshot.history_limit()))?;
         let mut index = 0;
         let mut failure = Ok(());
         let result = snapshot.encode(|bytes| {
@@ -231,7 +229,7 @@ mod tests {
         let (mut wake, _) = UnixStream::pair().unwrap();
         let terminal = PaneTerminal::new(Size::default(), 100);
         let mut sequencer = Sequencer::new(7);
-        let (mut subscription, snapshot) = sequencer.fresh(&terminal, &Admission::default()).unwrap();
+        let (mut subscription, snapshot) = sequencer.fresh(&terminal, &Admission::default(), 0).unwrap();
         let start = snapshot.cut();
         drop(snapshot);
         sequencer.output(b"last output");

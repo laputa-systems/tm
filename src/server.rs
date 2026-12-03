@@ -6909,7 +6909,7 @@ impl ServerState {
                 self.history_limit = limit;
                 for pane in self.sessions.iter().flat_map(|s| &s.windows).flat_map(|w| &w.panes) {
                     if !pane.pty.is_shared() {
-                        pane.pty.with_stream(|stream| stream.history_policy(limit));
+                        pane.pty.with_stream(|stream| stream.history_policy(limit, pane.terminal.replica_size()));
                     }
                 }
             }
@@ -9905,7 +9905,7 @@ impl ServerState {
             return Err(Refusal::ResyncRequired);
         }
         let admission = self.observation.get_or_init(Admission::default);
-        pane.pty.with_stream(|stream| stream.fresh(&pane.terminal, admission))
+        pane.pty.with_stream(|stream| stream.fresh(&pane.terminal, admission, self.history_limit))
             .ok_or(Refusal::Ended)?
     }
 
@@ -15221,9 +15221,7 @@ mod tests {
         let checkpoint = terminal::TerminalCheckpointV1::decode(&encoded).unwrap();
         state.resize_session(fixture.session_id, Size::new(32, 6), false);
         let resize = observer.next().unwrap().unwrap();
-        assert_eq!(resize.event(), &crate::pane_stream::Event::Control(
-            terminal::TerminalControl::Resize(Size::new(32, 6)),
-        ));
+        assert_eq!(resize.event(), &crate::pane_stream::Event::Resize(Size::new(32, 6), Some(10_000)));
         assert_eq!(resize.cut().geometry_epoch, checkpoint.cut().geometry_epoch + 1);
         state.set_global_option("history-limit", "12").unwrap();
         assert_eq!(observer.next().unwrap().unwrap().event(), &crate::pane_stream::Event::HistoryPolicy(12));

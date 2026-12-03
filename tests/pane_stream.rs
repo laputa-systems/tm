@@ -16,10 +16,10 @@ const WAIT: Duration = Duration::from_secs(5);
 fn open(mux: &Mux, pane: u64, schema: u32, cursor: Option<&[u8]>) -> UnixStream {
     let mut socket = UnixStream::connect(mux.socket()).unwrap();
     socket.set_read_timeout(Some(WAIT)).unwrap();
-    socket.write_all(&[14, 0, 77, 84]).unwrap();
+    socket.write_all(&[15, 0, 77, 84]).unwrap();
     let mut version = [0; 4];
     socket.read_exact(&mut version).unwrap();
-    assert_eq!(version, [14, 0, 77, 84]);
+    assert_eq!(version, [15, 0, 77, 84]);
     let mut request = vec![57];
     request.extend_from_slice(&pane.to_le_bytes());
     request.extend_from_slice(&schema.to_le_bytes());
@@ -51,15 +51,17 @@ fn relay_frame(from: &mut UnixStream, to: &mut UnixStream) -> Vec<u8> {
 fn drain_snapshot(socket: &mut UnixStream) -> Vec<u8> {
     let begin = frame(socket);
     assert_eq!(begin[0], 2);
+    assert_eq!(begin.len(), 61);
+    let cursor = &begin[1..53];
     loop {
         let message = frame(socket);
         if message[0] == 4 {
-            assert_eq!(&message[1..begin.len()], &begin[1..]);
+            assert_eq!(&message[1..53], cursor);
             break;
         }
         assert_eq!(message[0], 3);
     }
-    begin[1..].to_vec()
+    cursor.to_vec()
 }
 
 fn advance_until(observer: &mut Observer, marker: &str) {
@@ -299,11 +301,19 @@ fn resize_over_replica_budget_preserves_the_last_applied_grid() {
         })
     });
     let mut observer = Observer::connect(&path, pane, WAIT).unwrap();
+    assert_eq!(observer.history_policy(), Some(10_000));
+    tui.resize(Size::new(120, 50).unwrap()).unwrap();
+    while observer.history_policy() == Some(10_000) {
+        assert!(observer.advance().unwrap());
+    }
+    let history_limit = observer.history_policy().unwrap();
+    assert!((1..10_000).contains(&history_limit));
     let summary = observer.summary();
     tui.resize(Size::new(4000, 800).unwrap()).unwrap();
     let error = observer.advance().unwrap_err();
     assert_eq!(error.get_ref().and_then(|error| error.downcast_ref()), Some(&Termination::Budget));
     assert_eq!(observer.summary(), summary);
+    assert_eq!(observer.history_policy(), Some(history_limit));
     assert!(!observer.advance().unwrap());
     let termination = proxy.join().unwrap();
     assert_eq!(termination.len(), 34);
@@ -371,7 +381,7 @@ fn display_output_does_not_consume_replica_capacity() {
 }
 
 #[test]
-fn oversized_history_policy_preserves_last_applied_grid() {
+fn history_policy_increase_reclamps_and_keeps_the_observer_connected() {
     let scratch = Scratch::new("phlimit");
     let mux = Mux::tm(&scratch, "m");
     let pane = fixture(&mux);
@@ -381,11 +391,40 @@ fn oversized_history_policy_preserves_last_applied_grid() {
     assert_eq!(observer.history_policy(), Some(100));
     let summary = observer.summary();
     mux.ok(&["set-option", "-g", "history-limit", "1000000"]);
-    let error = observer.advance().unwrap_err();
-    assert_eq!(error.get_ref().and_then(|error| error.downcast_ref()), Some(&Termination::Budget));
+    assert!(observer.advance().unwrap());
     assert_eq!(observer.summary(), summary);
-    assert_eq!(observer.history_policy(), Some(100));
-    assert!(!observer.advance().unwrap());
+    assert!((10_000..1_000_000).contains(&observer.history_policy().unwrap()));
+    let fresh = Observer::connect(mux.socket(), pane, WAIT).unwrap();
+    assert_eq!(fresh.history_policy(), observer.history_policy());
+    mux.ok(&["send-keys", "-t", "S", "scroll", "Enter"]);
+    advance_until(&mut observer, "SCROLL_23");
+}
+
+#[test]
+fn wide_panes_bootstrap_with_the_announced_newest_history() {
+    let scratch = Scratch::new("pclamp");
+    let mux = Mux::tm(&scratch, "m");
+    for (cols, rows) in [(120, 50), (300, 100)] {
+        let session = format!("w{cols}");
+        mux.ok(&[
+            "new-session", "-d", "-s", &session, "-x", &cols.to_string(), "-y", &rows.to_string(),
+            "--", "sh", "-c",
+            "awk 'BEGIN {for (i=0; i<10100; i++) printf \"LINE_%05d\\n\", i}'; printf 'READY\\n'; read -r input",
+        ]);
+        assert!(mux.capture_until(&session, "READY", WAIT).contains("READY"));
+        let pane = mux.body(&["display-message", "-p", "-t", &session, "#{pane_id}"])
+            .strip_prefix('%').unwrap().parse().unwrap();
+        let mut observer = Observer::connect(mux.socket(), pane, WAIT).unwrap();
+        let limit = observer.history_policy().unwrap();
+        assert!((1..10_000).contains(&limit));
+        assert!(observer.summary().contains("READY"));
+        observer.scroll_to(usize::MAX);
+        let history = observer.summary();
+        let first = 10_102 - rows - limit;
+        assert_eq!(history.lines().next(), Some(format!("LINE_{first:05}").as_str()));
+        let canonical = mux.body(&["capture-pane", "-p", "-S", "-", "-t", &session]);
+        assert!(canonical.contains(&format!("LINE_{:05}", first - 1)));
+    }
 }
 
 #[test]

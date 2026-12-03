@@ -37,7 +37,6 @@ pub struct Observer {
     pane: u64,
     terminal: PaneTerminal,
     history_policy: Option<usize>,
-    capacity_geometry: (u16, u16, usize),
     viewport: usize,
     selection: Option<(Point, Point)>,
     ended: bool,
@@ -53,8 +52,8 @@ impl std::fmt::Debug for Observer {
 impl Observer {
     pub fn connect(socket: &Path, pane: u64, timeout: Duration) -> io::Result<Self> {
         let mut socket = request(socket, pane, None, timeout)?;
-        let cursor = match read(&mut socket)? {
-            Message::SnapshotBegin(cursor) => cursor,
+        let (cursor, history_limit) = match read(&mut socket)? {
+            Message::SnapshotBegin(cursor, history_limit) => (cursor, history_limit),
             Message::Terminated(_, reason) => return Err(io::Error::other(reason)),
             _ => return Err(invalid("expected snapshot begin")),
         };
@@ -82,10 +81,16 @@ impl Observer {
             .ok_or_else(|| invalid("invalid or oversized checkpoint"))?;
         drop(encoded);
         let mut terminal = checkpoint.into_terminal();
-        let capacity_geometry = terminal.replica_geometry();
-        if PaneTerminal::replica_capacity(capacity_geometry.0, capacity_geometry.1, capacity_geometry.2).is_none() {
+        let size = terminal.replica_size();
+        if PaneTerminal::replica_history_limit(size, 0).is_none() {
             let _ = observation::write(&mut socket, Message::Terminated(cursor.cut, Termination::Budget));
             return Err(io::Error::other(Termination::Budget));
+        }
+        let screen = terminal.parser.screen();
+        if screen.primary_scrollback_capacity() != history_limit || !screen.primary_history_fits_width()
+            || PaneTerminal::replica_capacity(size.cols(), size.rows(), history_limit).is_none()
+        {
+            return Err(invalid("invalid snapshot history capacity"));
         }
         terminal.parser.bound_replica_metadata();
         Ok(Self {
@@ -93,8 +98,7 @@ impl Observer {
             cursor,
             pane,
             terminal,
-            history_policy: None,
-            capacity_geometry,
+            history_policy: Some(history_limit),
             viewport: 0,
             selection: None,
             ended: false,
@@ -148,7 +152,7 @@ impl Observer {
             _ => return Err(invalid("expected observation record")),
         };
         let before = self.cursor.cut;
-        let resize = matches!(event, Event::Control(TerminalControl::Resize(_)));
+        let resize = matches!(event, Event::Resize(..));
         if before.incarnation != cut.incarnation
             || before.sequence.checked_add(1) != Some(cut.sequence)
             || before.byte_offset != start
@@ -156,27 +160,32 @@ impl Observer {
         {
             return Err(invalid("observation sequence or fence mismatch"));
         }
-        let (cols, rows, history) = self.capacity_geometry;
-        let proposed = match event {
-            Event::Control(TerminalControl::Resize(size)) => Some((
-                cols.max(size.cols()), rows.max(size.rows()), history.max(self.history_policy.unwrap_or(0)),
-            )),
-            Event::HistoryPolicy(limit) => Some((cols, rows, history.max(limit))),
-            _ => None,
-        };
-        if let Some((cols, rows, history)) = proposed {
-            if PaneTerminal::replica_capacity(cols, rows, history).is_none() {
-                let _ = observation::write(&mut self.socket, Message::Terminated(before, Termination::Budget));
-                return Err(io::Error::other(Termination::Budget));
-            }
-            if resize {
-                self.capacity_geometry = (cols, rows, self.capacity_geometry.2);
-            }
-        }
         match event {
             Event::Output(bytes) => self.terminal.feed_replica(&bytes),
+            Event::Resize(size, limit) => {
+                if PaneTerminal::replica_history_limit(size, 0).is_none() {
+                    let _ = observation::write(&mut self.socket, Message::Terminated(before, Termination::Budget));
+                    return Err(io::Error::other(Termination::Budget));
+                }
+                let limit = limit.filter(|&limit| PaneTerminal::replica_capacity(size.cols(), size.rows(), limit).is_some())
+                    .ok_or_else(|| invalid("invalid resize history capacity"))?;
+                let current = self.terminal.parser.screen().primary_scrollback_capacity();
+                if limit < current {
+                    self.terminal.limit_replica_history(limit);
+                }
+                self.terminal.apply_control(TerminalControl::Resize(size));
+                self.terminal.limit_replica_history(limit);
+                self.history_policy = Some(limit);
+            }
             Event::Control(control) => self.terminal.apply_control(control),
-            Event::HistoryPolicy(limit) => self.history_policy = Some(limit),
+            Event::HistoryPolicy(limit) => {
+                let size = self.terminal.replica_size();
+                if PaneTerminal::replica_capacity(size.cols(), size.rows(), limit).is_none() {
+                    return Err(invalid("invalid live history capacity"));
+                }
+                self.terminal.limit_replica_history(limit);
+                self.history_policy = Some(limit);
+            }
             Event::End { .. } => return Err(invalid("unexpected pane end record")),
         }
         self.cursor.cut = cut;
@@ -279,7 +288,6 @@ mod tests {
             pane: 0,
             terminal,
             history_policy: None,
-            capacity_geometry: (4, 2, 0),
             viewport: 0,
             selection: None,
             ended: false,
