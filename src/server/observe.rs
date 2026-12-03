@@ -2,14 +2,16 @@ use super::{SharedState, ShutdownGate};
 use crate::pane_stream::{Admission, Event, Refusal, Termination};
 use crate::protocol::observation::{self, Cursor, Message, Observe};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub(super) fn serve(mut stream: UnixStream, shared: &SharedState, gate: &ShutdownGate, request: Observe) {
-    if stream.set_write_timeout(Some(Duration::from_millis(250))).is_err() {
+    if stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() {
         return;
     }
     let _ = deliver(&mut stream, shared, gate, request);
@@ -67,7 +69,7 @@ fn deliver(stream: &mut UnixStream, shared: &SharedState, gate: &ShutdownGate, r
         Err(error) => return stop(stream, cursor.cut, error),
     };
     subscription.set_wake(wake_writer);
-    let mut delivered = cursor.cut;
+    let delivered = cursor.cut;
     if let Some(snapshot) = snapshot {
         observation::write(stream, Message::SnapshotBegin(cursor))?;
         let mut index = 0;
@@ -91,40 +93,80 @@ fn deliver(stream: &mut UnixStream, shared: &SharedState, gate: &ShutdownGate, r
     } else {
         observation::write(stream, Message::Resumed(cursor))?;
     }
-    while !gate.is_closing() {
+    deliver_live(stream, gate, &mut subscription, &mut wake_reader, cursor.cut)
+}
+
+fn deliver_live(
+    stream: &mut UnixStream,
+    gate: &ShutdownGate,
+    subscription: &mut crate::pane_stream::Subscription,
+    wake_reader: &mut UnixStream,
+    start: crate::terminal::CheckpointCut,
+) -> io::Result<()> {
+    let mut delivered = start;
+    let mut deadline = None;
+    loop {
+        if gate.is_closing() {
+            deadline.get_or_insert_with(|| Instant::now() + WRITE_TIMEOUT);
+        }
+        let mut writer = LiveWriter { stream, deadline };
         match subscription.next() {
             Ok(Some(record)) => {
                 if let Event::End { drained } = record.event() {
-                    return observation::write(stream, Message::Terminated(record.cut(), Termination::PaneGone { drained: *drained }));
+                    if !drained && gate.is_closing() {
+                        return observation::write(&mut writer, Message::Terminated(delivered, Termination::ServerShutdown));
+                    }
+                    return observation::write(&mut writer, Message::Terminated(record.cut(), Termination::PaneGone { drained: *drained }));
                 }
-                observation::write(stream, Message::Record(record.cut(), record.start(), record.event().clone()))?;
+                observation::write(&mut writer, Message::Record(record.cut(), record.start(), record.event().clone()))?;
                 delivered = record.cut();
             }
+            Ok(None) if deadline.is_some() => {
+                return observation::write(&mut writer, Message::Terminated(delivered, Termination::ServerShutdown));
+            }
             Ok(None) => {
-                if !wait(stream, &mut wake_reader, gate)? {
-                    if !gate.is_closing() {
-                        stream.set_read_timeout(Some(Duration::from_millis(250)))?;
-                        if let Ok(Message::Terminated(cut, Termination::Budget)) = observation::read(stream)
-                            && cut.incarnation == cursor.cut.incarnation
-                            && (cursor.cut.sequence..=delivered.sequence).contains(&cut.sequence)
-                        {
-                            let _ = stream.shutdown(std::net::Shutdown::Write);
-                        }
-                        return Ok(());
+                if !wait(stream, wake_reader, gate)? {
+                    if gate.is_closing() {
+                        continue;
                     }
-                    break;
+                    stream.set_read_timeout(Some(WRITE_TIMEOUT))?;
+                    if let Ok(Message::Terminated(cut, Termination::Budget)) = observation::read(stream)
+                        && cut.incarnation == start.incarnation
+                        && (start.sequence..=delivered.sequence).contains(&cut.sequence)
+                    {
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    }
+                    return Ok(());
                 }
             }
-            Err(error) => return stop(stream, delivered, error),
+            Err(error) => return stop(&mut writer, delivered, error),
         }
     }
-    if gate.is_closing() {
-        return observation::write(stream, Message::Terminated(delivered, Termination::ServerShutdown));
-    }
-    Ok(())
 }
 
-fn stop(stream: &mut UnixStream, cut: crate::terminal::CheckpointCut, error: Refusal) -> io::Result<()> {
+struct LiveWriter<'a> {
+    stream: &'a mut UnixStream,
+    deadline: Option<Instant>,
+}
+
+impl Write for LiveWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.stream.set_write_timeout(Some(remaining))?;
+        }
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn stop(stream: &mut impl Write, cut: crate::terminal::CheckpointCut, error: Refusal) -> io::Result<()> {
     let message = match error {
         Refusal::Lagged => Message::Terminated(cut, Termination::Lagged),
         Refusal::Budget => Message::Terminated(cut, Termination::Budget),
@@ -160,4 +202,34 @@ fn wait(stream: &UnixStream, wake: &mut UnixStream, gate: &ShutdownGate) -> io::
     }
     let _ = wake.read(&mut [0; 8192]);
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Size;
+    use crate::pane_stream::Sequencer;
+    use crate::terminal::PaneTerminal;
+
+    #[test]
+    fn shutdown_delivers_queued_output_and_drained_end() {
+        let gate = ShutdownGate::new().unwrap();
+        let (mut daemon, mut observer) = UnixStream::pair().unwrap();
+        observer.set_read_timeout(Some(WRITE_TIMEOUT)).unwrap();
+        let (mut wake, _) = UnixStream::pair().unwrap();
+        let terminal = PaneTerminal::new(Size::default(), 100);
+        let mut sequencer = Sequencer::new(7);
+        let (mut subscription, snapshot) = sequencer.fresh(&terminal, &Admission::default()).unwrap();
+        let start = snapshot.cut();
+        drop(snapshot);
+        sequencer.output(b"last output");
+        sequencer.end(true);
+        gate.begin_close(super::super::SocketAfterClose::Leave);
+
+        deliver_live(&mut daemon, &gate, &mut subscription, &mut wake, start).unwrap();
+        assert!(matches!(observation::read(&mut observer).unwrap(),
+            Message::Record(_, 0, Event::Output(bytes)) if bytes.as_ref() == b"last output"));
+        assert!(matches!(observation::read(&mut observer).unwrap(),
+            Message::Terminated(_, Termination::PaneGone { drained: true })));
+    }
 }
