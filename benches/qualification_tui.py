@@ -16,6 +16,8 @@ import termios
 import threading
 import time
 
+from qualification_signals import stop_cleanly
+
 root = Path(__file__).resolve().parents[1]
 env = os.environ.copy()
 for key in ("TMUX", "TMUX_PANE", "TM_SOCKET", "TM_CONFIG"):
@@ -313,20 +315,21 @@ def run(binary, workload, run_id, pane_count=None, client_count=1):
 
 Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
 extended = len(sys.argv) > 4 and sys.argv[4] == "extended"
-for run_id in range(int(sys.argv[3])):
-    for binary in sys.argv[1:3][::(-1 if run_id % 2 else 1)]:
-        if measure_memory:
-            for panes in ((16,) if controlled else (4, 16)):
-                for clients in (1, 2, 4):
-                    run(binary, "typing", run_id, panes, clients)
-        elif extended:
-            for panes in (1, 4, 16):
-                for clients in (1, 2, 4):
-                    run(binary, "typing", run_id, panes, clients)
-            for workload in ("redraw", "reconnect"):
-                run(binary, workload, run_id)
-        elif sys.argv[4:] == ["copy-output"]:
-            run(binary, "copy-output", run_id)
-        else:
-            for workload in ("typing", "copy", "noisy"):
-                run(binary, workload, run_id)
+with stop_cleanly():
+    for run_id in range(int(sys.argv[3])):
+        for binary in sys.argv[1:3][::(-1 if run_id % 2 else 1)]:
+            if measure_memory:
+                for panes in ((16,) if controlled else (4, 16)):
+                    for clients in (1, 2, 4):
+                        run(binary, "typing", run_id, panes, clients)
+            elif extended:
+                for panes in (1, 4, 16):
+                    for clients in (1, 2, 4):
+                        run(binary, "typing", run_id, panes, clients)
+                for workload in ("redraw", "reconnect"):
+                    run(binary, workload, run_id)
+            elif sys.argv[4:] == ["copy-output"]:
+                run(binary, "copy-output", run_id)
+            else:
+                for workload in ("typing", "copy", "noisy"):
+                    run(binary, workload, run_id)
