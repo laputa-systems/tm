@@ -13114,9 +13114,7 @@ fn modifier_parts(body: &str, prefix: &str) -> Option<(String, String)> {
 }
 
 fn format_display_width(value: &str) -> usize {
-    crate::cells::display_units(value).fold(0, |width, unit| {
-        width.saturating_add(crate::cells::display_unit_width(unit, width))
-    })
+    crate::cells::display_width(value)
 }
 
 fn take_display_width(value: &str, limit: usize, from_end: bool) -> String {
