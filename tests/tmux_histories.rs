@@ -1526,7 +1526,7 @@ impl World {
             }
             AttachedKind::ChildExit => {
                 let target = format!("{}:", op.text);
-                self.pair.both("attached", &["send-keys", "-t", &target, "go", "Enter"])?;
+                self.pair.both("attached", &["send-keys", "-t", &target, "Enter"])?;
             }
             AttachedKind::WindowFlood => {
                 let target = format!("{}:", op.text);
