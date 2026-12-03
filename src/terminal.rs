@@ -118,12 +118,10 @@ impl PaneTerminal {
 fn replica_output_scroll_bound(pending: &[u8], bytes: &[u8], rows: usize, cols: usize) -> usize {
     let mut input = pending.iter().chain(bytes).copied();
     let mut scrolls = 0usize;
-    let mut printable = 0usize;
-    let wrap_bound = |printable: usize| {
-        printable.saturating_mul(2).div_ceil(cols.saturating_sub(1).max(1))
-    };
+    let mut width = 0usize;
+    let mut wide = false;
     while let Some(byte) = input.next() {
-        let breaks_run = match byte {
+        match byte {
             0x1b => {
                 let mut tail = input.clone();
                 let next = tail.next();
@@ -131,13 +129,13 @@ fn replica_output_scroll_bound(pending: &[u8], bytes: &[u8], rows: usize, cols: 
                     input = tail;
                     match command {
                         b'm' | b'@' | b'J' | b'K' | b'L' | b'M' | b'P' | b'T' | b'X' | b's' | b't' => continue,
-                        b'A'..=b'H' | b'd' | b'f' | b'r' | b'`' | b'u' => {}
+                        b'A'..=b'H' | b'd' | b'f' | b'r' | b'`' | b'u' => scrolls += 1,
                         b'b' => scrolls += 2,
                         b'S' => scrolls += count.max(1).min(rows),
                         _ => scrolls += rows + 2,
                     }
                 } else if matches!(next, Some(b'D' | b'E' | b'M' | b'8' | b'c')) {
-                    scrolls += usize::from(matches!(next, Some(b'D' | b'E' | b'M')));
+                    scrolls += usize::from(next != Some(b'c'));
                     input = tail;
                 } else if matches!(next, Some(b'7' | b'=' | b'>' | b'g')) {
                     input = tail;
@@ -145,25 +143,18 @@ fn replica_output_scroll_bound(pending: &[u8], bytes: &[u8], rows: usize, cols: 
                 } else {
                     scrolls += rows + 2;
                 }
-                true
             }
-            0x0a..=0x0c | 0x84..=0x85 => {
-                scrolls += 1;
-                true
+            b'\t' | 0x0a..=0x0c => scrolls += 1,
+            b' '..=b'~' => width += 1,
+            0x80..=0xff => {
+                width += 1;
+                wide = true;
             }
-            b'\x08' | b'\t' | b'\r' => true,
-            b' '..=b'~' | 0x80..=0xff => {
-                printable += 1;
-                false
-            }
-            _ => false,
-        };
-        if breaks_run {
-            scrolls += wrap_bound(printable);
-            printable = 0;
+            _ => {}
         }
     }
-    scrolls + wrap_bound(printable)
+    let min_wrap_width = cols.saturating_sub(usize::from(wide)).max(1);
+    scrolls + width / min_wrap_width + 1
 }
 
 fn replica_csi(input: &mut impl Iterator<Item = u8>) -> Option<(u8, usize)> {
@@ -983,6 +974,21 @@ impl Drop for RawTerminal {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn short_line_burst_fits_with_full_scrollback() {
+        use super::{PaneTerminal, Size, replica_output_scroll_bound};
+        use crate::pane_stream::Event;
+
+        let mut terminal = PaneTerminal::new(Size::new(120, 24), 10_000);
+        terminal.feed_replica(&b"x\r\n".repeat(10_024));
+        assert_eq!(terminal.parser.screen().scrollback_len(), 10_000);
+        let lines = 2_700;
+        let burst = b"x\r\n".repeat(lines);
+        assert!(terminal.replica_mutation_peak(&Event::Output(burst.clone().into()), 63 * 1024 * 1024).is_some(),
+            "a burst of short log lines must not exhaust the replica budget");
+        assert_eq!(replica_output_scroll_bound(&[], &burst, 24, 120), lines + lines / 120 + 1);
+    }
+
     #[test]
     fn sgr_heavy_replica_redraw_fits_budget() {
         use super::{PaneTerminal, Size};
