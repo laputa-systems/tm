@@ -1294,18 +1294,54 @@ struct Buffer {
 }
 
 struct PanePipe {
-    sender: std::sync::mpsc::Sender<Vec<u8>>,
+    sender: std::sync::mpsc::SyncSender<Vec<u8>>,
     open: Arc<AtomicBool>,
-    writer: UnixStream,
+    helper: Arc<PipeHelper>,
 }
 
 impl PanePipe {
     fn is_open(&self) -> bool {
         self.open.load(std::sync::atomic::Ordering::Acquire)
     }
+}
 
-    fn close(&self) {
-        let _ = self.writer.shutdown(Shutdown::Write);
+struct PipeHelper {
+    pid: libc::pid_t,
+    reaped: Mutex<bool>,
+}
+
+impl PipeHelper {
+    fn wait_and_reap(&self, mut child: std::process::Child) {
+        loop {
+            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+            // SAFETY: info is a valid siginfo_t, and WNOWAIT leaves the helper
+            // unreaped so its pid cannot be reused before `reaped` is set.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        let mut reaped = self.reaped.lock().unwrap_or_else(|error| error.into_inner());
+        let _ = child.wait();
+        *reaped = true;
+    }
+
+    fn terminate(&self) {
+        let reaped = self.reaped.lock().unwrap_or_else(|error| error.into_inner());
+        if !*reaped {
+            // SAFETY: the helper is not reaped while `reaped` is false and the
+            // lock is held, so pid still names the helper.
+            unsafe {
+                libc::kill(self.pid, libc::SIGTERM);
+            }
+        }
     }
 }
 
@@ -7233,11 +7269,7 @@ impl ServerState {
         let had_pipe = self
             .pane_pipes
             .remove(&pane_id)
-            .is_some_and(|pipe| {
-                let was_open = pipe.is_open();
-                pipe.close();
-                was_open
-            });
+            .is_some_and(|pipe| pipe.open.load(std::sync::atomic::Ordering::Acquire));
         let Some(command) = command.filter(|command| !command.is_empty()) else {
             return Ok(String::new());
         };
@@ -7245,36 +7277,48 @@ impl ServerState {
             return Ok(String::new());
         }
         let command = self.render_pane(session_index, window_index, pane_id, command)?;
-        let (writer, input) = UnixStream::pair().map_err(|error| format!("pipe-pane: {error}"))?;
-        let mut stdin = writer.try_clone().map_err(|error| format!("pipe-pane: {error}"))?;
         let mut child = Command::new("/bin/sh")
             .arg("-c")
             .arg(&command)
             .env_clear()
             .envs(self.command_environment(Some(session_index)))
-            .stdin(Stdio::from(OwnedFd::from(input)))
+            .stdin(Stdio::piped())
             .spawn()
             .map_err(|error| format!("pipe-pane: {error}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "pipe-pane could not open command stdin".to_owned())?;
+        let pid = libc::pid_t::try_from(child.id())
+            .map_err(|_| "pipe-pane: helper pid out of range".to_owned())?;
+        let helper = Arc::new(PipeHelper {
+            pid,
+            reaped: Mutex::new(false),
+        });
+        let reaper = Arc::clone(&helper);
         thread::Builder::new()
             .name(format!("tm-pipe-reap-{pane_id}"))
-            .spawn(move || { let _ = child.wait(); })
+            .spawn(move || reaper.wait_and_reap(child))
             .map_err(|error| format!("pipe-pane: {error}"))?;
         let open = Arc::new(AtomicBool::new(true));
         let writer_open = Arc::clone(&open);
-        let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+        let writer_helper = Arc::clone(&helper);
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
         thread::Builder::new()
             .name(format!("tm-pipe-{pane_id}"))
             .spawn(move || {
+                let mut stdin = stdin;
                 while let Ok(bytes) = receiver.recv() {
                     if stdin.write_all(&bytes).is_err() {
                         break;
                     }
                 }
                 writer_open.store(false, std::sync::atomic::Ordering::Release);
-                let _ = stdin.shutdown(Shutdown::Write);
+                drop(stdin);
+                writer_helper.terminate();
             })
             .map_err(|error| format!("pipe-pane: {error}"))?;
-        self.pane_pipes.insert(pane_id, PanePipe { sender, open, writer });
+        self.pane_pipes.insert(pane_id, PanePipe { sender, open, helper });
         Ok(String::new())
     }
 
@@ -12025,7 +12069,7 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
                             let pipe = state
                                 .pane_pipes
                                 .get(&pane_id)
-                                .map(|pipe| pipe.sender.clone());
+                                .map(|pipe| (pipe.sender.clone(), Arc::clone(&pipe.open), Arc::clone(&pipe.helper)));
                             let mut panes = state
                                 .sessions
                                 .iter_mut()
@@ -12126,8 +12170,11 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
                         } else {
                             break false;
                         }
-                        if let Some((pipe, bytes)) = pipe_payload {
-                            let _ = pipe.send(bytes);
+                        if let Some(((pipe, open, helper), bytes)) = pipe_payload
+                            && pipe.try_send(bytes).is_err()
+                        {
+                            open.store(false, Ordering::Release);
+                            helper.terminate();
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
