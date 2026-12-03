@@ -232,6 +232,21 @@ preserves trailing blanks, wrapping, styles, links and tab identity.
 | `ServerState::{capture_pane,mouse_context_for_pane}`, `format_pane` | Capture uses the live parser plus `raw_hyperlink_row`; mouse/format paths select live or frozen bytes to run `mouse_hyperlink_at` and reconstruct hit-testing state. |
 | `pane_content_for_format`, `Pane::linked_clone`, `ClearHistory` dispatch | Replay for format searches, alias creation and preserved visible state after clearing history. |
 
+TS3 moves live reads to `PaneTerminal`. Indexed engine rows expose text,
+styles, wrap flags, links and intact tabs without changing the viewport. OSC
+2/7 metadata is decoded as complete sequences arrive, and clearing history
+discards the retained rows without replaying the live parser. Copy navigation
+reads rows on demand; an explicit search may still traverse the retained
+history if the match is far from the cursor.
+
+TS4 must still replace two replay paths: `copy-mode -s` freezes the source's
+raw bytes and rebuilds an isolated parser at the target size;
+`Pane::linked_clone` replays raw bytes for `link-window` and grouped-window
+synchronization. These aliases share the PTY but not their parser, geometry,
+or copy-mode state. The reader fans a single physical read out to the aliases
+by PTY PID; the pipe branch receives it once. TS5 must sequence physical reads
+before any per-alias fanout, not publish one record per parser update.
+
 Checkpoint type: `TerminalCheckpointV1`, tagged with the exact backend/schema
 ID, pane incarnation, event sequence, byte offset, geometry epoch, dimensions,
 history floor and retained bounds. It contains all state that can affect a
