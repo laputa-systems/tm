@@ -28,13 +28,9 @@ pub(crate) enum TerminalControl {
 
 impl PaneTerminal {
     pub(crate) fn fork(&self) -> Self {
-        let mut output_state = self.output_state.clone();
-        output_state.take_audible_bell();
-        output_state.take_query_replies();
-        output_state.take_metadata();
         Self {
             parser: self.parser.fork(),
-            output_state,
+            output_state: self.output_state.fork(),
             history_floor: self.history_floor,
         }
     }
@@ -158,6 +154,17 @@ impl Default for OutputState {
 }
 
 impl OutputState {
+    fn fork(&self) -> Self {
+        Self {
+            pending: self.pending.clone(),
+            last_printed: self.last_printed.clone(),
+            wrap: self.wrap,
+            focus_events: self.focus_events,
+            extended_keys: self.extended_keys,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn process(&mut self, parser: &mut Parser, bytes: &[u8]) {
         self.pending.extend_from_slice(bytes);
         if self.pending.len() > MAX_PENDING_BYTES {

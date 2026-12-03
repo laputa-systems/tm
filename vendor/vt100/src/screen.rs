@@ -97,6 +97,16 @@ pub struct Screen {
 
 impl Screen {
     #[cfg(feature = "std")]
+    pub(crate) fn charge_retained(&self, budget: &mut crate::checkpoint::RetainedBudget) -> Option<()> {
+        self.grid.charge_retained(budget)?;
+        self.alternate_grid.charge_retained(budget)?;
+        if let Some(link) = &self.hyperlink {
+            crate::row::Row::charge_link(link, budget)?;
+        }
+        Some(())
+    }
+
+    #[cfg(feature = "std")]
     pub(crate) fn encode_checkpoint(&self, out: &mut crate::checkpoint::Encoder) -> Option<()> {
         self.grid.encode_checkpoint(out)?;
         self.alternate_grid.encode_checkpoint(out)?;

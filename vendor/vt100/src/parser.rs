@@ -6,6 +6,17 @@ pub struct Parser<CB: crate::Callbacks = ()> {
 }
 
 impl Parser {
+    /// Upper bound for a fork's retained backing, including sizing scratch.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn retained_bytes(&self, limit: usize) -> Option<usize> {
+        let mut budget = crate::checkpoint::RetainedBudget::new(limit);
+        budget.charge(core::mem::size_of::<Self>())?;
+        budget.charge(self.parser.continuation_capacity())?;
+        self.screen().charge_retained(&mut budget)?;
+        Some(limit - budget.remaining())
+    }
+
     /// Clones both the retained screen and the parser continuation, without callbacks.
     #[must_use]
     pub fn fork(&self) -> Self {

@@ -7,10 +7,24 @@ pub(crate) struct TerminalCheckpointV1 {
 
 impl TerminalCheckpointV1 {
     pub(crate) fn after_effects(terminal: &PaneTerminal) -> Self {
+        Self::at_cut(terminal, CheckpointCut::default())
+    }
+
+    pub(crate) fn at_cut(terminal: &PaneTerminal, cut: CheckpointCut) -> Self {
         Self {
             terminal: terminal.fork(),
-            cut: CheckpointCut::default(),
+            cut,
         }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by snapshot admission"))]
+    pub(crate) fn retained_bytes(terminal: &PaneTerminal, limit: usize) -> Option<usize> {
+        let state = &terminal.output_state;
+        let sidecar = std::mem::size_of::<Self>() - std::mem::size_of::<Parser>()
+            + state.pending.capacity()
+            + state.last_printed.as_ref().map_or(0, Vec::capacity);
+        let parser = terminal.parser.retained_bytes(limit.checked_sub(sidecar)?)?;
+        Some(sidecar + parser)
     }
 
     pub(crate) fn restore(&self) -> PaneTerminal {
@@ -172,6 +186,10 @@ mod tests {
         for _ in 0..10_040 {
             terminal.feed(b"The bounded snapshot includes history without allocating encoded rows.\r\n");
         }
+        let charge = TerminalCheckpointV1::retained_bytes(&terminal, 64 * 1024 * 1024).unwrap();
+        assert!(charge > 20 * 1024 * 1024);
+        assert_eq!(TerminalCheckpointV1::retained_bytes(&terminal, charge), Some(charge));
+        assert_eq!(TerminalCheckpointV1::retained_bytes(&terminal, charge - 1), None);
         let checkpoint = TerminalCheckpointV1::after_effects(&terminal);
         let mut count = 0;
         assert!(checkpoint.write(&mut |fragment| {
