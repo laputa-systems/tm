@@ -63,6 +63,49 @@ real terminal boundary for tm alone; see [PTY integration tests](ptytest.md).
 Passing the suite establishes compatibility only for the exercised flows, not
 for the whole tmux command or configuration surface.
 
+## Terminal-stream qualification
+
+Run the five host gates on native Linux x86_64, Linux arm64, and macOS arm64
+with the pinned reference dependencies and toolchain. From the checkout root:
+
+```sh
+mkdir -p .work/tmp
+isolated() {
+  env -u TMUX -u TMUX_PANE -u TM_SOCKET -u TM_CONFIG \
+    TMPDIR="$PWD/.work/tmp" TMUX_TMPDIR="$PWD/.work/tmp" "$@"
+}
+isolated make test
+isolated make parity
+isolated make lint
+perf-gate-ready -1 && isolated make perf && perf-gate-ready -1
+```
+
+Then run the one command matching the host (see [release setup](release.md)):
+
+```sh
+isolated make qualify TARGET=x86_64-unknown-linux-musl
+isolated make qualify TARGET=aarch64-unknown-linux-musl
+isolated make qualify TARGET=aarch64-apple-darwin
+```
+
+The CI matrix exercises test/parity on Linux arm64 and macOS arm64 and lint on Linux
+arm64. Those jobs are not evidence for the perf or dist gates.
+
+| Design scenario | Automated evidence |
+| --- | --- |
+| TUI equivalence | `make parity` against pinned tmux 3.8, the ANSI oracle comparisons in `src/server.rs`, and raw PTY integration suites for attach, copy, input, terminal modes, and notifications. |
+| Checkpoint and replay | `every_byte_cut_preserves_terminal_continuation`, `checkpoint_after_full_history_preserves_width_and_height_growth`, and `replica_feed_and_restore_do_not_produce_terminal_effects` in the library. |
+| Bootstrap races and resume | `snapshot_and_suffix_preserve_continuation_while_delivery_is_blocked` and `cancellation_while_final_checkpoint_chunk_is_in_flight` in the library; socket tests for disconnects, exact cursors, and stale incarnations. |
+| Independent consumers | Two reference consumers retain separate selection and viewport while an attached client inputs text and receives exactly one terminal query reply. |
+| Slow consumers and bounds | A blocked reader is evicted while the same producer, another pane, control requests, and a fast observation make progress. Admission limits and charges are tested separately; on Linux, observer teardown counts the daemon's fds and threads. |
+| Malformed input and lifecycle | Codec tests reject truncated frames, bad tags/lengths and malformed checkpoints. Socket tests reject unsupported schema, exercise drain and terminate reasons, and fence replacement panes. The low-limit library test forces snapshot reservation overflow without touching the pane. |
+| Shared mutation | Socket test compares capture and replay across clear-history, history policy, PTY resize, terminal reset and subsequent output, then opens a fresh observation after respawn. |
+
+Run the library and socket subset with
+`isolated cargo test --lib --test pane_stream --test protocol_version -- --test-threads=4`.
+These are automated observations; clipboard/bell and human interactive TUI
+verification still require the separate terminal procedure above.
+
 ## Differential tests
 
 A differential test runs one scenario against tm and the reference and

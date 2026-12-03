@@ -170,6 +170,11 @@ fn nonreader_is_evicted_without_stalling_the_producing_pane() {
     let scratch = Scratch::new("pslow");
     let mux = Mux::tm(&scratch, "m");
     let pane = fixture(&mux);
+    mux.ok(&[
+        "new-session", "-d", "-s", "OTHER", "--", "sh", "-c",
+        "printf 'READY\\n'; read -r input; printf 'OTHER_%s\\n' \"$input\"; exec sleep 30",
+    ]);
+    assert!(mux.capture_until("OTHER", "READY", WAIT).contains("READY"));
     let mut slow = open(&mux, pane, 1, None);
     let cursor = drain_snapshot(&mut slow);
     let mut keeper = open(&mux, pane, 1, Some(&cursor));
@@ -192,6 +197,8 @@ fn nonreader_is_evicted_without_stalling_the_producing_pane() {
         while frame(&mut keeper)[0] == 6 {}
     });
     mux.ok(&["send-keys", "-t", "S", "stream-flood", "Enter"]);
+    mux.ok(&["send-keys", "-t", "OTHER", "PROGRESS", "Enter"]);
+    assert!(mux.capture_until("OTHER", "OTHER_PROGRESS", WAIT).contains("OTHER_PROGRESS"));
     assert!(mux.capture_until("S", "STREAM_FLOOD_DONE", WAIT).contains("STREAM_FLOOD_DONE"));
     tail_read.recv_timeout(WAIT).unwrap();
     let message = frame(&mut open(&mux, pane, 1, Some(&cursor)));
@@ -213,10 +220,65 @@ fn nonreader_is_evicted_without_stalling_the_producing_pane() {
 }
 
 #[test]
+fn shared_terminal_controls_preserve_replica_continuation() {
+    let scratch = Scratch::new("pcontrol");
+    let mux = Mux::tm(&scratch, "m");
+    let pane = fixture(&mux);
+    mux.ok(&["send-keys", "-t", "S", "scroll", "Enter"]);
+    assert!(mux.capture_until("S", "SCROLL_23", WAIT).contains("SCROLL_23"));
+    let scenario = Scenario::new("shared terminal controls with pane observer").unwrap()
+        .command(CommandSpec::new(mux.binary()).args(["-S", mux.socket().to_str().unwrap(), "attach", "-t", "S"]))
+        .size(Size::new(40, 6).unwrap())
+        .environment(TestEnv::hermetic().unwrap())
+        .protocol_profile(ProtocolProfile::xterm_minimal_v1());
+    let mut tui = PtyTest::spawn(scenario).unwrap();
+    tui.wait_for_screen(tui.deadline(WAIT), "attached", |screen| screen.contains("SCROLL_23")).unwrap();
+    let mut observer = Observer::connect(mux.socket(), pane, WAIT).unwrap();
+    observer.scroll_to(usize::MAX);
+    assert!(observer.summary().contains("VT_FIXTURE_READY"));
+    observer.scroll_to(0);
+
+    mux.ok(&["clear-history", "-t", "S"]);
+    assert!(observer.advance().unwrap());
+    observer.scroll_to(usize::MAX);
+    assert!(!observer.summary().contains("VT_FIXTURE_READY"));
+    observer.scroll_to(0);
+    assert_eq!(observer.summary(), mux.body(&["capture-pane", "-pt", "S"]));
+
+    mux.ok(&["set-option", "-g", "history-limit", "100"]);
+    assert!(observer.advance().unwrap());
+    assert_eq!(observer.history_policy(), Some(100));
+    tui.resize(Size::new(32, 8).unwrap()).unwrap();
+    assert!(observer.advance().unwrap());
+    assert_eq!(mux.body(&["display-message", "-p", "-t", "S", "#{pane_width}x#{pane_height}"]), "32x7");
+    mux.ok(&["send-keys", "-R", "-t", "S", "input", "Enter"]);
+    advance_until(&mut observer, "INPUT_ACK");
+    assert_eq!(observer.summary(), mux.body(&["capture-pane", "-pt", "S"]));
+
+    mux.ok(&["respawn-pane", "-k", "-t", "S", "--", env!("CARGO_BIN_EXE_tm-pty-fixture")]);
+    assert!(mux.capture_until("S", "VT_FIXTURE_READY", WAIT).contains("VT_FIXTURE_READY"));
+    assert!(observer.reconnect(mux.socket(), WAIT).is_err());
+    let mut replacement = Observer::connect(mux.socket(), pane, WAIT).unwrap();
+    mux.ok(&["send-keys", "-t", "S", "input", "Enter"]);
+    advance_until(&mut replacement, "INPUT_ACK");
+    assert_eq!(replacement.summary(), mux.body(&["capture-pane", "-pt", "S"]));
+}
+
+#[test]
 fn stream_admission_is_bounded_and_reclaimed_on_disconnect() {
     let scratch = Scratch::new("plimit");
     let mux = Mux::tm(&scratch, "m");
     let pane = fixture(&mux);
+    #[cfg(target_os = "linux")]
+    let (usage, baseline) = {
+        let pid = mux.body(&["display-message", "-p", "-t", "S", "#{pid}"]);
+        let usage = move || {
+            let entries = |name| std::fs::read_dir(format!("/proc/{pid}/{name}")).unwrap().count();
+            (entries("fd"), entries("task"))
+        };
+        let baseline = usage();
+        (usage, baseline)
+    };
     let mut first = open(&mux, pane, 1, None);
     let cursor = drain_snapshot(&mut first);
     let mut observers = vec![first];
@@ -235,6 +297,19 @@ fn stream_admission_is_bounded_and_reclaimed_on_disconnect() {
         }
         assert_eq!(reply, [1, 2]);
         assert!(Instant::now() < deadline, "disconnect did not release observation slot");
+    }
+    drop(observers);
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let current = usage();
+            if current.0 <= baseline.0 && current.1 <= baseline.1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "resources did not return to {baseline:?}: {current:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
