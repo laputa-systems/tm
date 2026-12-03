@@ -35,11 +35,15 @@ impl InputQueue {
 
 /// One Unix PTY master and the process group it owns.
 pub(crate) struct Pty {
-    master: Arc<Mutex<File>>,
+    master: Arc<Mutex<PtyMaster>>,
     input: Option<InputQueue>,
     pid: libc::pid_t,
     incarnation: Option<u64>,
-    stream: Arc<Mutex<Option<Sequencer>>>,
+}
+
+struct PtyMaster {
+    file: File,
+    stream: Option<Sequencer>,
 }
 
 impl Clone for Pty {
@@ -50,7 +54,6 @@ impl Clone for Pty {
             input: self.input.clone(),
             pid: self.pid,
             incarnation: self.incarnation,
-            stream: Arc::clone(&self.stream),
         }
     }
 }
@@ -60,11 +63,10 @@ impl Pty {
         let master = File::open("/dev/null")?;
         let incarnation = Sequencer::new_incarnation();
         Ok(Self {
-            master: Arc::new(Mutex::new(master)),
+            master: Arc::new(Mutex::new(PtyMaster { file: master, stream: incarnation.map(Sequencer::new) })),
             input: None,
             pid: 0,
             incarnation,
-            stream: Self::new_stream(incarnation),
         })
     }
 
@@ -173,32 +175,27 @@ impl Pty {
             ?;
         let incarnation = Sequencer::new_incarnation();
         Ok(Self {
-            master: Arc::new(Mutex::new(master_file)),
+            master: Arc::new(Mutex::new(PtyMaster { file: master_file, stream: incarnation.map(Sequencer::new) })),
             input: Some(InputQueue { sender, queued }),
             pid,
             incarnation,
-            stream: Self::new_stream(incarnation),
         })
     }
 
     pub(crate) fn reader(&self) -> io::Result<File> {
-        self.master.lock().map_err(|_| poisoned())?.try_clone()
+        self.master.lock().map_err(|_| poisoned())?.file.try_clone()
     }
 
     pub(crate) fn pid(&self) -> libc::pid_t {
         self.pid
     }
 
-    fn new_stream(incarnation: Option<u64>) -> Arc<Mutex<Option<Sequencer>>> {
-        Arc::new(Mutex::new(incarnation.map(Sequencer::new)))
-    }
-
     pub(crate) fn with_stream<R>(&self, apply: impl FnOnce(&mut Sequencer) -> R) -> Option<R> {
-        self.stream.lock().unwrap().as_mut().map(apply)
+        self.master.lock().unwrap().stream.as_mut().map(apply)
     }
 
     pub(crate) fn is_shared(&self) -> bool {
-        Arc::strong_count(&self.stream) > 1
+        !self.is_last_handle()
     }
 
     pub(crate) fn incarnation(&self) -> Option<u64> {
@@ -216,7 +213,7 @@ impl Pty {
     fn foreground_pgrp(&self) -> Option<libc::pid_t> {
         let master = self.master.lock().ok()?;
         // SAFETY: the master descriptor is a live terminal endpoint.
-        let pgrp = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
+        let pgrp = unsafe { libc::tcgetpgrp(master.file.as_raw_fd()) };
         (pgrp > 0).then_some(pgrp)
     }
 
@@ -263,7 +260,7 @@ impl Pty {
             ws_ypixel: 0,
         };
         let master = self.master.lock().map_err(|_| poisoned())?;
-        tcsetwinsize(master.as_fd(), winsize).map_err(io::Error::from)?;
+        tcsetwinsize(master.file.as_fd(), winsize).map_err(io::Error::from)?;
         // SAFETY: the negative pid addresses the PTY child's process group.
         unsafe { libc::kill(-self.pid, libc::SIGWINCH) };
         Ok(())
