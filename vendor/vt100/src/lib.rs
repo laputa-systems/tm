@@ -69,3 +69,13 @@ pub use parser::Parser;
 pub use screen::{
     CursorStyle, MouseProtocolEncoding, MouseProtocolMode, Screen,
 };
+
+/// Cells and metadata for a retained terminal row.
+pub struct RetainedRow<'a> {
+    /// Cells in their stored columns, including wide continuations.
+    pub cells: &'a [Cell],
+    /// OSC 8 payloads sorted by their leading cell column.
+    pub hyperlinks: &'a [(u16, alloc::sync::Arc<alloc::string::String>)],
+    /// Whether this row soft-wraps to the next row.
+    pub wrapped: bool,
+}

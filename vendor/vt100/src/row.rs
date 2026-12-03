@@ -4,6 +4,7 @@ use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 #[derive(Clone, Debug, Default)]
 struct Links {
     cells: Vec<(u16, Arc<String>)>,
+    tabs: Vec<(u16, u16)>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,12 +78,32 @@ impl Row {
             (Ok(index), None) => { links.remove(index); }
             (Err(_), None) => {}
         }
-        if links.is_empty() {
+        self.trim_metadata();
+    }
+
+    fn trim_metadata(&mut self) {
+        if self.links.as_ref().is_some_and(|meta| meta.cells.is_empty() && meta.tabs.is_empty()) {
             self.links = None;
         }
     }
 
+    pub fn tab(&mut self, start: u16, end: u16) {
+        if start >= end || self.cells[usize::from(start)..usize::from(end)]
+            .iter().any(|cell| !cell.is_default())
+        {
+            return;
+        }
+        let tabs = &mut self.links.get_or_insert_with(Box::default).tabs;
+        tabs.retain(|&(left, right)| right <= start || left >= end);
+        let at = tabs.partition_point(|&(left, _)| left < start);
+        tabs.insert(at, (start, end));
+    }
+
     pub fn get_mut(&mut self, col: u16) -> Option<&mut crate::Cell> {
+        if let Some(meta) = &mut self.links {
+            meta.tabs.retain(|&(start, end)| col < start || col >= end);
+            self.trim_metadata();
+        }
         self.cells.get_mut(usize::from(col))
     }
 
@@ -100,7 +121,7 @@ impl Row {
             return;
         }
 
-        let is_wide_continuation = self.get_mut(i).is_some_and(|cell| {
+        let is_wide_continuation = self.cells.get_mut(usize::from(i)).is_some_and(|cell| {
             let is_wc = cell.is_wide_continuation();
             if is_wc {
                 cell.set_wide_continuation(false);
@@ -119,6 +140,16 @@ impl Row {
                     *col = next;
                 }
                 true
+            });
+            links.tabs.retain_mut(|(start, end)| {
+                if *start >= i {
+                    let Some(next) = end.checked_add(count) else { return false };
+                    *start += count;
+                    *end = next;
+                    true
+                } else {
+                    *end <= i
+                }
             });
         }
         if is_wide_continuation {
@@ -156,16 +187,26 @@ impl Row {
                 }
                 true
             });
-            if links.cells.is_empty() {
-                self.links = None;
-            }
+            links.tabs.retain_mut(|(start, end)| {
+                if *start >= range.end {
+                    *start -= range.end - range.start;
+                    *end -= range.end - range.start;
+                    true
+                } else {
+                    *end <= range.start
+                }
+            });
         }
+        self.trim_metadata();
     }
 
     pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
         let wide = self.cells[usize::from(i)].is_wide();
         self.clear_wide(i);
         self.cells[usize::from(i)].clear(attrs);
+        if let Some(meta) = &mut self.links {
+            meta.tabs.retain(|&(start, end)| i < start || i >= end);
+        }
         self.set_hyperlink(i, None);
         // `wide` is captured pre-erase on purpose: a 2-wide char occupies the
         // logical last column at cols() - 2. saturating_sub guards the
@@ -193,10 +234,9 @@ impl Row {
         if let Some(links) = &mut self.links {
             let end = links.cells.partition_point(|&(col, _)| col < retained);
             links.cells.truncate(end);
-            if links.cells.is_empty() {
-                self.links = None;
-            }
+            links.tabs.retain(|&(_, end)| end <= retained);
         }
+        self.trim_metadata();
     }
 
     fn grow_unchecked(&mut self, len: u16, cell: crate::Cell) {
@@ -232,7 +272,8 @@ impl Row {
             .rev()
             .take_while(|c| **c == crate::cell::Cell::DEFAULT)
             .count();
-        self.cells.truncate(self.cells.len() - excess);
+        let tab_end = self.links.as_ref().and_then(|meta| meta.tabs.last()).map_or(0, |&(_, end)| usize::from(end));
+        self.cells.truncate((self.cells.len() - excess).max(tab_end));
         self.cells.shrink_to_fit();
     }
 
@@ -305,6 +346,33 @@ impl Row {
         }
         if prev_col == start && wrapping {
             contents.push('\n');
+        }
+    }
+
+    pub fn write_copy_contents(&self, contents: &mut String, width: u16) {
+        let Some(meta) = &self.links else {
+            self.write_contents(contents, 0, width, false);
+            return;
+        };
+        let mut tabs = meta.tabs.iter().peekable();
+        let mut next_column = 0;
+        for (column, cell) in (0..width).zip(&self.cells) {
+            if column < next_column || cell.is_wide_continuation() {
+                continue;
+            }
+            if let Some((_, end)) = tabs.next_if(|(start, _)| *start == column) {
+                if *end <= width {
+                    contents.extend(core::iter::repeat_n(' ', usize::from(column - next_column)));
+                    contents.push('\t');
+                    next_column = *end;
+                    continue;
+                }
+            }
+            if cell.has_contents() {
+                contents.extend(core::iter::repeat_n(' ', usize::from(column - next_column)));
+                contents.push_str(cell.contents());
+                next_column = column + if cell.is_wide() { 2 } else { 1 };
+            }
         }
     }
 
@@ -678,6 +746,27 @@ impl Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_identity_shifts_with_the_row_and_drops_when_overwritten() {
+        let mut row = Row::new(16);
+        let attrs = crate::attrs::Attrs::default();
+        row.get_mut(0).unwrap().set('A', attrs);
+        row.tab(1, 8);
+        row.get_mut(8).unwrap().set('B', attrs);
+        let copy_text = |row: &Row| {
+            let mut text = String::new();
+            row.write_copy_contents(&mut text, 16);
+            text
+        };
+        assert_eq!(copy_text(&row), "A\tB");
+        row.insert(0, 1);
+        assert_eq!(copy_text(&row), " A\tB");
+        row.remove(0..1);
+        assert_eq!(copy_text(&row), "A\tB");
+        row.get_mut(4).unwrap().set('X', attrs);
+        assert_eq!(copy_text(&row), "A   X   B");
+    }
 
     // An orphaned wide cell (wide flag set, no continuation) in a
     // one-column row must not make Row::erase underflow when it derives the

@@ -208,6 +208,15 @@ impl Grid {
         self.rows.iter()
     }
 
+    pub fn retained_row(&self, index: usize) -> Option<&crate::row::Row> {
+        let len = self.scrollback_len();
+        if let Some(index) = index.checked_sub(len) {
+            self.rows.get(index)
+        } else {
+            self.scrollback.as_ref()?.rows.get(index)
+        }
+    }
+
     pub fn drawing_rows_mut(
         &mut self,
     ) -> impl Iterator<Item = &mut crate::row::Row> {
@@ -842,9 +851,12 @@ impl Grid {
     }
 
     pub fn col_tab(&mut self) {
+        let start = self.pos.col;
         self.pos.col -= self.pos.col % 8;
         self.pos.col = self.pos.col.saturating_add(8);
         self.col_clamp();
+        let end = self.pos.col;
+        self.current_row_mut().tab(start, end);
     }
 
     pub fn col_set(&mut self, i: u16) {
