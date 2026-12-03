@@ -26,7 +26,7 @@ enum Command {
     Position(u16, u16),
     Erase(CellStyle),
     Text(Range<usize>, CellStyle),
-    Cells(Range<usize>),
+    Cells(usize),
 }
 
 impl SurfaceInput {
@@ -76,7 +76,7 @@ impl SurfaceInput {
         }));
         let end = self.cells.len();
         if start != end {
-            self.layer().commands.push(Command::Cells(start..end));
+            self.layer().commands.push(Command::Cells(end - start));
         }
     }
 
@@ -215,10 +215,12 @@ impl SurfaceInput {
         let rows = usize::from(size.rows());
         let mut surface = ComposedFrame {
             size,
-            cells: vec![Cell::default(); rows * cols],
+            cells: Vec::with_capacity(rows * cols),
             cursor: cursor.clamp(size),
             chrome: self.chrome,
         };
+        surface.cells.resize_with(rows * cols, Cell::default);
+        let mut pane_cells = self.cells.into_iter();
         let (mut row, mut col) = (0, 0);
         let chrome = surface.chrome.take();
         for layer in std::iter::once(&self.panes).chain(chrome.as_ref()) {
@@ -262,21 +264,26 @@ impl SurfaceInput {
                             }
                         }
                     }
-                    Command::Cells(ref range) => {
-                        if col + range.len() <= cols
-                            && !self.cells[range.end - 1].wide()
-                            && !self.cells[range.start].continuation()
+                    Command::Cells(len) => {
+                        let cells = &pane_cells.as_slice()[..len];
+                        if col + len <= cols
+                            && !cells[len - 1].wide()
+                            && !cells[0].continuation()
                         {
                             let start = row * cols + col;
                             surface.clear_pair_at(row, col);
-                            surface.clear_pair_at(row, col + range.len() - 1);
-                            surface.cells[start..start + range.len()].clone_from_slice(&self.cells[range.clone()]);
-                            col += range.len();
+                            surface.clear_pair_at(row, col + len - 1);
+                            for (target, source) in surface.cells[start..start + len]
+                                .iter_mut().zip(pane_cells.by_ref().take(len))
+                            {
+                                *target = source;
+                            }
+                            col += len;
                             continue;
                         }
-                        for cell in &self.cells[range.clone()] {
+                        for cell in pane_cells.by_ref().take(len) {
                             if !cell.continuation() {
-                                surface.put(&mut row, &mut col, cell.clone());
+                                surface.put(&mut row, &mut col, cell);
                             }
                         }
                     }
@@ -368,10 +375,11 @@ impl ComposedFrame {
                     hyperlink = next_link;
                 }
                 append_cell_style(output, &mut style, cell.style());
-                if cell.bytes().is_empty() {
+                let bytes = cell.bytes();
+                if bytes.is_empty() {
                     output.push(b' ');
                 } else {
-                    output.extend_from_slice(cell.bytes());
+                    output.extend_from_slice(bytes);
                 }
             }
             if hyperlink.is_some() {
