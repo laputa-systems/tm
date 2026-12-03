@@ -36,12 +36,6 @@ pub(crate) fn display_width(value: &str) -> usize {
     })
 }
 
-pub(crate) fn display_width_of(chars: impl Iterator<Item = char>) -> usize {
-    chars.fold(0, |width, character| {
-        width.saturating_add(char_width(character, width))
-    })
-}
-
 #[cfg(test)]
 pub(crate) fn is_wide(character: char) -> bool {
     UnicodeWidthChar::width(character).is_some_and(|width| width >= 2)
@@ -49,18 +43,29 @@ pub(crate) fn is_wide(character: char) -> bool {
 
 pub(crate) fn display_column_to_char_index(line: &str, column: usize) -> usize {
     let mut display_column = 0;
-    for (index, character) in line.chars().enumerate() {
-        let width = char_width(character, display_column);
+    let mut index = 0;
+    for unit in display_units(line) {
+        let width = display_unit_width(unit, display_column);
         if column < display_column.saturating_add(width) {
             return index;
         }
         display_column = display_column.saturating_add(width);
+        index += unit.chars().count();
     }
-    line.chars().count()
+    index
 }
 
 pub(crate) fn char_index_to_display_column(line: &str, index: usize) -> usize {
-    display_width_of(line.chars().take(index))
+    let mut column = 0;
+    let mut remaining = index;
+    for unit in display_units(line) {
+        if remaining == 0 {
+            break;
+        }
+        column += display_unit_width(unit, column);
+        remaining = remaining.saturating_sub(unit.chars().count());
+    }
+    column
 }
 
 #[cfg(test)]
