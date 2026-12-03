@@ -322,17 +322,107 @@ isolated python3 benches/qualification_tui.py "$TS1_BIN" target/release/tm 5 ext
 isolated python3 benches/qualification_stream.py target/release/tm target/release/examples/observe_pane --pairs 5
 ```
 
-**Not qualified:** The concurrent frozen-copy fixture
-(`isolated python3 benches/qualification_tui.py "$TS5_BIN" target/release/tm 5 copy-output`)
-did not see its expected oldest history marker on the TS5 baseline; no
-candidate speed or correctness inference follows from that run. Observer
-coexistence with an attached TUI and nonreader teardown are correctness tests,
-not measured performance here. Reference-consumer resume processing and
-actual topology lock hold time are unmeasured. **Needs environment:** native
-arm64 performance gates (see [roadmap Status](roadmap.md#ts7-host-gates)),
-and Linux profiling access (`perf stat -e task-clock true` is denied here;
-`/sys/kernel/tracing` is inaccessible). Lock-hold instrumentation still
-needs a measurement driver; a successful privilege probe is not a lock result.
+### Follow-up qualification
+
+The follow-up used the same optimized TS5 baseline against the TS6 merge
+for the first batch and against the build with the TMUX-82 format fix for
+the second. Host preflight and postflight accepted both noisy runs. Across
+21 and 31 interleaved pairs,
+nearest-rank p95 was 262.02 → 328.83 ms and 482.81 → 530.59 ms respectively.
+Pooling the 52 pairs gave p95 **471.22 → 481.14 ms (+2.1%)** and median
+244.31 → 244.99 ms, with ranges of 221.40–533.67 and 223.22–554.72 ms.
+The paired bootstrap interval for the pooled p95 change (10,000 resamples)
+was roughly −20% to +59%. The tail varies between runs on both builds. This
+does not establish a reproducible increase beyond 5% or prove that the
+underlying effect is below 5%. Combined CPU medians were 23 → 24 ticks,
+terminal egress 23,932 → 23,890 bytes, and summed RSS high-water marks
+11,764 → 12,020 KiB. The workload includes the PTY producer, terminal
+ingest, and waiting for the throttled attached display; it does not isolate
+per-byte parser cost.
+
+Concurrent ordinary copy used a separate detached producer in the same
+daemon. The driver verified all 10,000 history rows, waited for the attached
+copy view, released the producer through a FIFO and checked that the
+producer was still active when the attached client rendered the oldest
+marker. Across five pairs, the copy-to-marker median was **28.26 → 29.28 ms**
+(27.80–30.15 → 28.45–34.05), terminal egress 2,897 → 2,896 bytes, aggregate
+daemon/client CPU 22 → 21 ticks, and summed RSS high-water marks
+15,292 → 15,476 KiB. This is not cross-pane `copy-mode -s`: that separate
+fixture exposed a baseline viewport bug tracked as TMUX-84.
+
+The documented stream contract is to evict observers beyond the 1 MiB
+live allowance, not to keep up with every burst rate. Five pairs per target
+used 100,000 paced rows. The following is completion throughput from input to
+the observed and canonical final marker, not a peak capacity prediction:
+
+| Target rows/s | Observed rows/s median (range) | Completions | Median live bytes |
+| ---: | ---: | ---: | ---: |
+| 50,000 | 49,647 (49,155–49,658) | 5/5 | 918,502 |
+| 100,000 | 98,499 (97,559–98,625) | 5/5 | 913,810 |
+| 200,000 | 194,097 (189,898–194,414) | 5/5 | 911,234 |
+| 400,000 | 373,604 (306,059–375,750) | 5/5 | 908,474 |
+
+At the fastest tested loss-free pace, median completion rates were 372,776
+rows/s unobserved and 373,604 observed, and aggregate CPU was 6 → 12 ticks.
+The paced writer yields between batches; this result does not overturn the
+two `Lagged` results for the unpaced burst, or demonstrate sustained rates
+beyond the measured 100,000 rows.
+
+Reference replay reused the actual bootstrapped replica, requested its
+retained cursor after a populated suffix, and compared the final replica
+summary with the canonical capture. Five runs per suffix, medians and ranges:
+
+| Suffix | Resume fence ms | Fence request through applied final marker ms | Median records applied |
+| ---: | ---: | ---: | ---: |
+| 100 rows | 0.121 (0.119–0.138) | 0.228 (0.221–0.317) | 9 |
+| 10,000 rows | 0.156 (0.135–0.291) | 14.926 (11.817–21.552) | 2,524 |
+
+The applied interval includes the socket exchange, decoding, terminal
+replay, and the example's summary after each record. Replay did not take
+a new checkpoint or silently skip to the current state.
+
+Separately instrumented optimized daemons timed topology-lock sections
+from after acquisition to just before release (attach snapshots time only
+the snapshot work after condition-variable waits). Recording to CSV occurred
+after dropping the guard; these are lock sections, not lock acquisition
+latencies or uninstrumented end-to-end timings. Six noisy runs per binary
+and five resumed runs per suffix on TS6 gave the following samples:
+
+| Section | TS5 samples | TS5 median / p95 / max µs | TS6 samples | TS6 median / p95 / max µs |
+| --- | ---: | ---: | ---: | ---: |
+| Noisy PTY ingest | 118,437 | 5.07 / 10.58 / 2,466 | 114,279 | 5.11 / 11.63 / 3,185 |
+| Noisy attach snapshot | 99 | 63.55 / 81.00 / 90.92 | 94 | 60.37 / 81.50 / 117.30 |
+| Noisy control dispatch | 54 | 62.03 / 634.43 / 995.13 | 54 | 60.82 / 682.34 / 698.19 |
+| Observer fresh checkpoint cut | — | — | 10 | 618.45 / 677.30 / 677.30 |
+| Observer retained-cursor admission | — | — | 10 | 4.37 / 10.14 / 10.14 |
+
+The noisy control-dispatch samples include fixture setup commands, not just
+the read-only control probe. Ingest samples are per read; their count and
+size vary with PTY scheduling. The ingest tail was higher on the instrumented
+TS6 run, but these samples do not attribute the uninstrumented latency
+variation to a particular code change.
+
+```sh
+isolated cargo build --locked --release --bin tm --example observe_pane --example qualification_resume
+isolated python3 benches/qualification_tui.py "$TS5_BIN" target/release/tm 21 noisy
+isolated python3 benches/qualification_tui.py "$TS5_BIN" target/release/tm 31 noisy
+isolated python3 benches/qualification_tui.py "$TS5_BIN" target/release/tm 5 copy-output
+isolated python3 benches/qualification_stream.py target/release/tm target/release/examples/observe_pane --pairs 5 --rates 50000 100000 200000 400000
+isolated python3 benches/qualification_stream.py target/release/tm target/release/examples/observe_pane --pairs 5 --resume-client target/release/examples/qualification_resume
+```
+
+To reproduce the lock probe, use disposable worktrees at `4d4a61d` and
+`d5ae7c9`. Apply `benches/qualification_topology.patch` in each with
+`git apply` (on TS5 include only `--include=src/server.rs`). Build each
+with `isolated cargo build --locked --release --bin tm`, then run the noisy
+driver with that binary in both slots and three pairs. Use five
+`--resume-client` pairs with the instrumented TS6 daemon. For each
+invocation, set `TM_QUALIFY_TOPOLOGY` to a new absolute CSV path. The probe
+is not compiled into the normal binaries.
+
+Observer coexistence with an attached TUI and nonreader teardown are
+correctness tests, not performance measurements here. **Needs environment:**
+native arm64 gates (see [roadmap Status](roadmap.md#ts7-host-gates)).
 
 ## Benchmark boundary before TS1
 

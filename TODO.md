@@ -389,12 +389,21 @@ if it outlives the pipe. Reference: `cmd-pipe-pane.c` (close, replace, and
 write callback), `window.c` (destroy readiness and teardown), `server-fn.c`
 (pane kill and exit), `spawn.c` (respawn), and `server.c` (child reaping).
 
-### TMUX-82 · P3 · Match incomplete time directives in musl release builds
+### TMUX-83 · P4 · Match unsupported time directives across libc implementations
 
 - **Area:** Format parity
-- **Where:** `src/server.rs` `format_strftime`, `tests/tmux_cli_flags.rs`
-- **Problem:** On Linux x86_64, `make qualify TARGET=x86_64-unknown-linux-musl` fails `display::display_display_message_flags_match_the_reference`: `display-message -p %` gives an empty line from the static dist binary, while the pinned tmux 3.8 reference gives a literal percent and newline. It reproduces against both TS5 (`4d4a61d`) and TS6 (`d5ae7c9`) dist binaries; the GNU host test passes. The format helper delegates expansion to the platform's `strftime`.
-- **Recommendation:** Specify the intended literal/incomplete directive behavior and compare both host and dist builds against the pinned reference, including valid directives and escaped percent signs. Do not weaken the existing differential probe.
+- **Where:** `src/server.rs` `format_strftime`
+- **Problem:** Unsupported directives such as `%Q` and incomplete modifiers such as `%E` produce empty output with musl and are preserved literally by pinned tmux 3.8 on glibc. TMUX-82 fixed a bare trailing percent; these directives are separate from that qualification probe.
+- **Recommendation:** Establish the reference behavior across supported hosts before normalizing unsupported directives. Keep valid platform-specific directives and their arguments intact.
+- **Fix with:** reference-parity
+- **Effort:** S
+
+### TMUX-84 · P3 · Render the scrolled source in cross-pane copy mode
+
+- **Area:** Copy mode
+- **Where:** `src/server.rs` `CopySourceView`, `src/server/render.rs` copy-mode branch
+- **Problem:** In the TS5 PTY baseline, `copy-mode -s SOURCE -t S` followed by `history-top` moved the copy position to `[9963/9963]` but the attached client still drew `ROW09964` instead of the oldest row. The action updates the source parser's offset, but `CopySourceView` resets it on drop and the renderer reads the source at its current offset. The ordinary-copy workload uses another producer in the same daemon; it does not qualify this variant.
+- **Recommendation:** Have the renderer use the logical copy viewport without mutating the source. Cover scrolling both directions in an attached target and compare with pinned tmux 3.8.
 - **Fix with:** reference-parity
 - **Effort:** S
 

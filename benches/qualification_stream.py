@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import select
+import shlex
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -91,7 +93,7 @@ def wait_marker(pipe, marker):
     raise RuntimeError(f"observer did not reach {marker!r}")
 
 
-def run(binary, example, env, rows, paired_index):
+def run(binary, example, env, rows, paired_index, rate=None, resume_client=None):
     with tempfile.TemporaryDirectory(prefix="t7-", dir=env["TMPDIR"]) as tmp:
         daemon_path = Path(tmp) / "s"
 
@@ -118,8 +120,23 @@ def run(binary, example, env, rows, paired_index):
         bootstrap = None
         boot_bytes = 0
         try:
+            produce = f"seq -f 'O%06.0f' {rows}"
+            if rate is not None:
+                pacing = """
+import os, sys, time
+rows, rate = map(int, sys.argv[1:])
+batch = max(1, rate // 100)
+started = time.monotonic()
+for first in range(1, rows + 1, batch):
+    end = min(rows + 1, first + batch)
+    time.sleep(max(0, (end - 1) / rate - (time.monotonic() - started)))
+    data = b"".join(f"O{i:06}\\n".encode() for i in range(first, end))
+    while data:
+        data = data[os.write(1, data):]
+"""
+                produce = shlex.join([sys.executable, "-c", pacing, str(rows), str(rate)])
             program = (f"stty -echo; seq -f 'H%05.0f' 10006; echo READY; read -r go; "
-                       f"seq -f 'O%06.0f' {rows}; echo FINISHED; exec sleep 30")
+                       f"{produce} && echo FINISHED; exec sleep 30")
             command("new-session", "-d", "-s", "S", "-x", "40", "-y", "8", "--", "sh", "-c", program)
             capture_until(b"READY")
             assert command("capture-pane", "-pS", "-", "-t", "S").splitlines()[0] == b"H00001"
@@ -143,7 +160,8 @@ def run(binary, example, env, rows, paired_index):
                 worker = threading.Thread(target=forward)
                 worker.start()
                 started = time.perf_counter_ns()
-                child = subprocess.Popen([example, proxy, pane], env=env,
+                client = [resume_client, proxy, daemon_path, pane] if resume_client else [example, proxy, pane]
+                child = subprocess.Popen(client, env=env, stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 wait_marker(child.stdout, b"READY")
                 bootstrap = (time.perf_counter_ns() - started) / 1e6
@@ -155,7 +173,7 @@ def run(binary, example, env, rows, paired_index):
             assert command("display-message", "-p", "-t", "S", "CONTROL").strip() == b"CONTROL"
             control = (time.perf_counter_ns() - control_start) / 1e6
             loss = None
-            if child:
+            if child and not resume_client:
                 try:
                     wait_marker(child.stdout, b"FINISHED")
                 except RuntimeError:
@@ -173,10 +191,19 @@ def run(binary, example, env, rows, paired_index):
                           control_ms=control, bootstrap_ms=bootstrap, bootstrap_bytes=boot_bytes,
                           live_bytes=counts[1] - boot_bytes, request_bytes=counts[0],
                           daemon=daemon, replica=proc(child.pid) if child and not loss else None,
-                          loss=loss, resume_ms=None)
+                          loss=loss, resume_ms=None, target_rows_per_s=rate)
             if relay_failure:
                 raise relay_failure[0]
-            if child and not loss and rows == 100:
+            if child and resume_client:
+                stdout, stderr = child.communicate(input=f"O{rows:06}\n".encode(), timeout=8)
+                if child.returncode != 0:
+                    raise RuntimeError(f"resume client failed: {stderr.decode()}")
+                samples, summary = stdout.decode().split("\n", 1)
+                fence, applied, records = map(int, samples.split())
+                assert summary.strip() == captured.decode().strip()
+                report["replica_resume"] = dict(fence_ms=fence / 1e6, applied_ms=applied / 1e6,
+                                                records=records)
+            elif child and not loss and rows == 100 and rate is None:
                 report["resume_ms"] = resume_wire(daemon_path, int(pane.removeprefix("%")), header)
             print(json.dumps(report), flush=True)
         finally:
@@ -184,6 +211,7 @@ def run(binary, example, env, rows, paired_index):
             if child:
                 child.terminate()
                 child.wait(timeout=8)
+                child.stdin.close()
                 child.stdout.close()
                 child.stderr.close()
             if worker:
@@ -199,6 +227,9 @@ if __name__ == "__main__":
     parser.add_argument("tm")
     parser.add_argument("observe_pane")
     parser.add_argument("--pairs", type=int, default=5)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--rates", nargs="+", type=int, help="pace 100,000 rows at each listed rows/sec")
+    mode.add_argument("--resume-client", help="run the optimized qualification_resume example")
     args = parser.parse_args()
     env = {key: value for key, value in os.environ.items()
            if key not in ("TMUX", "TMUX_PANE", "TM_SOCKET", "TM_CONFIG")}
@@ -207,6 +238,11 @@ if __name__ == "__main__":
     env.update(TERM="xterm-256color", TMPDIR=str(scratch), TMUX_TMPDIR=str(scratch))
     with stop_cleanly():
         for index in range(args.pairs):
-            for rows in (100, 100000):
-                for example in (None, args.observe_pane)[::(-1 if index % 2 else 1)]:
-                    run(args.tm, example, env, rows, index)
+            if args.resume_client:
+                for rows in (100, 10000):
+                    run(args.tm, args.observe_pane, env, rows, index, resume_client=args.resume_client)
+            else:
+                workloads = [(100000, rate) for rate in args.rates] if args.rates else [(100, None), (100000, None)]
+                for rows, rate in workloads:
+                    for example in (None, args.observe_pane)[::(-1 if index % 2 else 1)]:
+                        run(args.tm, example, env, rows, index, rate=rate)
