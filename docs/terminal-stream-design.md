@@ -239,13 +239,17 @@ discards the retained rows without replaying the live parser. Copy navigation
 reads rows on demand; an explicit search may still traverse the retained
 history if the match is far from the cursor.
 
-TS4 must still replace two replay paths: `copy-mode -s` freezes the source's
-raw bytes and rebuilds an isolated parser at the target size;
-`Pane::linked_clone` replays raw bytes for `link-window` and grouped-window
-synchronization. These aliases share the PTY but not their parser, geometry,
-or copy-mode state. The reader fans a single physical read out to the aliases
-by PTY PID; the pipe branch receives it once. TS5 must sequence physical reads
-before any per-alias fanout, not publish one record per parser update.
+TS4 uses callback-free typed checkpoints for both former replay paths.
+`copy-mode -s` freezes the original source state, derives a view at the target
+geometry, and re-derives that view only when geometry changes. Linked/grouped
+windows fork the engine and wrapper together. These aliases share the PTY
+but not their parser, geometry, or copy-mode state. The reader fans a single
+physical read out to the aliases by PTY PID; the pipe branch receives it once.
+TS5 must sequence physical reads before any per-alias fanout, not publish one
+record per parser update. Its stream cut will populate the codec's incarnation,
+sequence, byte offset and geometry epoch; local forks need no stream position.
+Pane title and current path remain pane-owned delivery metadata, not pending
+effects in the restored terminal.
 
 Checkpoint type: `TerminalCheckpointV1`, tagged with the exact backend/schema
 ID, pane incarnation, event sequence, byte offset, geometry epoch, dimensions,

@@ -447,15 +447,6 @@ suites do not cover.
 - **Fix with:** none
 - **Effort:** S
 
-### TMUX-71 · P4 · Each pane keeps up to 32 MiB of raw output to work around vt100 gaps
-
-- **Area:** Performance
-- **Where:** `src/server.rs` (`retain_raw_output`, `checkpoint_raw_output`, and `ServerState::enter_copy_mode`), `src/model.rs` (`Pane::linked_clone`)
-- **Problem:** Live consumers use semantic rows, and live copy refresh no longer clones raw output. Panes still retain up to 32 MiB of raw bytes for frozen copy sources and linked clones; legacy compaction still reads retained history under the server lock.
-- **Recommendation:** In TS4, replace frozen and linked replay with checked terminal checkpoints before retiring the raw buffer.
-- **Fix with:** make-it-fast
-- **Effort:** L
-
 ### TMUX-79 · P4 · Dependency and binary size audits remain unperformed
 
 - **Area:** Dependencies
