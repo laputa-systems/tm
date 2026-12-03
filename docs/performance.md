@@ -127,6 +127,12 @@ cases, and redraw and reconnect tails need more evidence. Terminal output
 counts cover the PTY readers, not the render socket; CPU ticks are too coarse
 for short interaction samples.
 
+After revising the encoder, five fresh alternating PTY pairs put typing
+p95 within 3.6% across the pane/client sweep. The revised copy, noisy,
+redraw and reconnect p95 values were 32.717 → 33.068, 270.401 → 281.034,
+16.897 → 16.813, and 1.249 → 1.235 ms, respectively. Copy, noisy and
+reconnect still have only five observations per side.
+
 For peak memory, eight alternating pairs per configuration sampled the
 server and all attached clients together throughout typing, reading
 `/proc/<pid>/smaps_rollup` in one sweep about every 2 ms. The peak of these
