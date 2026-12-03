@@ -214,8 +214,7 @@ impl DrawnCell {
 
 pub(super) struct ComposedFrame {
     size: Size,
-    cells: Vec<Cell>,
-    row_ends: Vec<usize>,
+    rows: Vec<Vec<Cell>>,
     cursor: DisplayCursor,
     chrome: Option<Layer>,
 }
@@ -226,8 +225,7 @@ impl SurfaceInput {
         let rows = usize::from(size.rows());
         let mut surface = ComposedFrame {
             size,
-            cells: vec![Cell::default(); rows * cols],
-            row_ends: Vec::with_capacity(rows),
+            rows: (0..rows).map(|_| Vec::new()).collect(),
             cursor: cursor.clamp(size),
             chrome: self.chrome,
         };
@@ -244,8 +242,13 @@ impl SurfaceInput {
                     Command::Erase(style) => {
                         if col < cols {
                             surface.clear_pair_at(row, col);
-                            surface.cells[row * cols + col..(row + 1) * cols]
-                                .fill(Cell::Drawn(DrawnCell { style, ..DrawnCell::default() }));
+                            let cells = &mut surface.rows[row];
+                            if style == CellStyle::default() {
+                                cells.truncate(col);
+                            } else {
+                                cells.resize_with(cols, Cell::default);
+                                cells[col..].fill(Cell::Drawn(DrawnCell { style, ..DrawnCell::default() }));
+                            }
                         }
                     }
                     Command::Text(ref range, style) => {
@@ -260,11 +263,13 @@ impl SurfaceInput {
                             } else if !character.is_control() {
                                 match crate::cells::display_unit_width(unit, col) {
                                     0 if col > 0 => {
-                                        let mut index = row * cols + col - 1;
-                                        if surface.cells[index].continuation() {
+                                        let cells = &mut surface.rows[row];
+                                        let mut index = col - 1;
+                                        if cells.get(index).is_some_and(Cell::continuation) {
                                             index -= 1;
                                         }
-                                        surface.cells[index].append(character);
+                                        cells.resize_with(cells.len().max(index + 1), Cell::default);
+                                        cells[index].append(character);
                                     }
                                     0 => {}
                                     width => {
@@ -281,15 +286,25 @@ impl SurfaceInput {
                             && cells.last().is_none_or(|cell| !cell.wide())
                             && cells.first().is_none_or(|cell| !cell.continuation())
                         {
-                            let start = row * cols + col;
                             surface.clear_pair_at(row, col);
                             surface.clear_pair_at(row, col + width - 1);
-                            for (target, source) in surface.cells[start..start + stored]
-                                .iter_mut().zip(pane_cells.by_ref().take(stored))
-                            {
-                                *target = source;
+                            let cells = &mut surface.rows[row];
+                            if stored != 0 {
+                                let end = col + stored;
+                                cells.resize_with(cells.len().max(end), Cell::default);
+                                for (target, source) in cells[col..end]
+                                    .iter_mut().zip(pane_cells.by_ref().take(stored))
+                                {
+                                    *target = source;
+                                }
                             }
-                            surface.cells[start + stored..start + width].fill(Cell::default());
+                            let tail_start = col + stored;
+                            let tail_end = col + width;
+                            if tail_end >= cells.len() {
+                                cells.truncate(tail_start);
+                            } else {
+                                cells[tail_start..tail_end].fill(Cell::default());
+                            }
                             col += width;
                             continue;
                         }
@@ -305,50 +320,31 @@ impl SurfaceInput {
             }
         }
         surface.chrome = chrome;
-        drop(pane_cells);
-        surface.trim_rows();
+        for cells in &mut surface.rows {
+            let len = cells.iter().rposition(|cell| !cell.is_empty()).map_or(0, |col| col + 1);
+            cells.truncate(len);
+            if len <= cells.capacity() / 2 {
+                cells.shrink_to_fit();
+            }
+        }
         surface
     }
 }
 
 
 impl ComposedFrame {
-    fn trim_rows(&mut self) {
-        let cols = usize::from(self.size.cols());
-        let mut write = 0;
-        for row in 0..usize::from(self.size.rows()) {
-            let start = row * cols;
-            let cells = &self.cells[start..start + cols];
-            let len = cells.iter().rposition(|cell| !cell.is_empty()).map_or(0, |col| col + 1);
-            if write != start {
-                for col in 0..len {
-                    self.cells.swap(write + col, start + col);
-                }
-            }
-            write += len;
-            self.row_ends.push(write);
-        }
-        self.cells.truncate(write);
-        if write <= self.cells.capacity() / 2 {
-            self.cells.shrink_to_fit();
-        }
-    }
-
-    fn row(&self, row: usize) -> &[Cell] {
-        let start = if row == 0 { 0 } else { self.row_ends[row - 1] };
-        &self.cells[start..self.row_ends[row]]
-    }
-
     pub(super) fn same_chrome(&self, other: &Self) -> bool {
         self.chrome == other.chrome
     }
 
     fn clear_pair_at(&mut self, row: usize, col: usize) {
-        let index = row * usize::from(self.size.cols()) + col;
-        if self.cells[index].continuation() {
-            self.cells[index - 1] = Cell::default();
-        } else if self.cells[index].wide() {
-            self.cells[index + 1] = Cell::default();
+        let cells = &mut self.rows[row];
+        if let Some(cell) = cells.get(col) {
+            if cell.continuation() {
+                cells[col - 1] = Cell::default();
+            } else if cell.wide() && col + 1 < cells.len() {
+                cells[col + 1] = Cell::default();
+            }
         }
     }
 
@@ -356,9 +352,8 @@ impl ComposedFrame {
         if *row + 1 < usize::from(self.size.rows()) {
             *row += 1;
         } else {
-            let cols = usize::from(self.size.cols());
-            self.cells.rotate_left(cols);
-            self.cells[*row * cols..].fill(Cell::default());
+            self.rows.rotate_left(1);
+            self.rows[*row].clear();
         }
     }
 
@@ -375,21 +370,23 @@ impl ComposedFrame {
             *col = 0;
         }
         self.clear_pair_at(*row, *col);
-        let index = *row * cols + *col;
         if width == 2 {
             self.clear_pair_at(*row, *col + 1);
-            self.cells[index + 1] = Cell::Continuation;
         }
-        self.cells[index] = cell;
+        let cells = &mut self.rows[*row];
+        cells.resize_with(cells.len().max(*col + width), Cell::default);
+        if width == 2 {
+            cells[*col + 1] = Cell::Continuation;
+        }
+        cells[*col] = cell;
         *col += width;
     }
 
     pub(super) fn encode(&self, previous: Option<&Self>, output: &mut Vec<u8>) {
         let mut changed = false;
-        for row in 0..self.row_ends.len() {
-            let cells = self.row(row);
+        for (row, cells) in self.rows.iter().enumerate() {
             if let Some(previous) = previous
-                && previous.row(row) == cells
+                && previous.rows[row] == *cells
             {
                 continue;
             }
@@ -441,5 +438,21 @@ impl ComposedFrame {
                 cursor => cursor.write(output),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_pane_cells_clear_an_overlapping_wide_glyph_without_extending_the_row() {
+        let mut input = SurfaceInput::default();
+        input.text("好");
+        input.position(1, 2);
+        input.pane_cells(std::iter::repeat_n((None, false, None), 10));
+        let frame = input.compose(Size::new(20, 2), DisplayCursor::Hidden);
+        assert!(frame.rows[0].is_empty());
+        assert!(frame.rows[1].is_empty());
     }
 }
