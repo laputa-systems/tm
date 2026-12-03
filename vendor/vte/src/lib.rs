@@ -64,6 +64,10 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     osc_raw: ArrayVec<u8, OSC_RAW_BUF_SIZE>,
     #[cfg(feature = "std")]
     osc_raw: Vec<u8>,
+    #[cfg(feature = "std")]
+    osc_limit: Option<usize>,
+    #[cfg(feature = "std")]
+    osc_overflow: bool,
     osc_params: [(usize, usize); MAX_OSC_PARAMS],
     osc_num_params: usize,
     ignoring: bool,
@@ -79,6 +83,16 @@ impl Parser {
 }
 
 impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
+    /// Drop OSC strings exceeding the bounded replay buffer.
+    #[cfg(feature = "std")]
+    pub fn bound_osc(&mut self, limit: usize) {
+        self.osc_limit = Some(limit);
+        if self.osc_raw.len() > limit && self.state == State::OscString {
+            self.osc_overflow = true;
+        }
+        self.osc_raw.truncate(limit);
+        self.osc_raw.shrink_to_fit();
+    }
     /// Create a new Parser with a custom size for the Operating System Command
     /// buffer.
     ///
@@ -374,6 +388,8 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             0x5D => {
                 self.osc_raw.clear();
                 self.osc_num_params = 0;
+                #[cfg(feature = "std")]
+                { self.osc_overflow = false; }
                 self.state = State::OscString
             },
             0x5E..=0x5F => self.state = State::SosPmApcString,
@@ -544,6 +560,11 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
     #[inline(always)]
     fn action_osc_put(&mut self, byte: u8) {
+        #[cfg(feature = "std")]
+        if self.osc_limit == Some(self.osc_raw.len()) {
+            self.osc_overflow = true;
+            return;
+        }
         #[cfg(not(feature = "std"))]
         {
             if self.osc_raw.is_full() {
@@ -554,6 +575,13 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     }
 
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
+        #[cfg(feature = "std")]
+        if self.osc_overflow {
+            self.osc_raw.clear();
+            self.osc_num_params = 0;
+            self.osc_overflow = false;
+            return;
+        }
         self.action_osc_put_param();
         self.osc_dispatch(performer, byte);
         self.osc_raw.clear();

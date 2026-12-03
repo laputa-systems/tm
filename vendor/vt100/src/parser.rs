@@ -15,16 +15,27 @@ impl Parser {
         Some(limit - budget.remaining())
     }
 
-    /// Charges retained state and conservative row and parser growth before mutation.
+    /// Bounds a replica's grid and metadata backing, including a full fork.
     #[cfg(feature = "std")]
     #[must_use]
-    pub fn mutation_peak_bytes(&self, cols: usize, rows: usize, history: usize, scratch: usize, limit: usize) -> Option<usize> {
-        let mut budget = crate::checkpoint::RetainedBudget::new(limit);
+    pub fn replica_capacity(cols: usize, rows: usize, history: usize, scratch: usize, limit: usize) -> Option<usize> {
+        let mut budget = crate::checkpoint::AllocationBudget::new(limit);
+        let row = crate::row::Row::replica_row_bytes(cols)?;
+        let slots = rows.checked_mul(2)?.checked_add(history)?.checked_add(16)?;
+        for _ in 0..2 {
+            budget.charge(core::mem::size_of::<Self>())?;
+            budget.charge(crate::screen::Screen::replica_link_capacity())?;
+            budget.charge(row.checked_mul(slots)?)?;
+        }
         budget.charge(scratch)?;
-        budget.charge(self.screen().history_growth_bytes(history)?)?;
-        budget.charge(crate::row::Row::max_backing_bytes(cols)?.checked_mul(rows)?)?;
-        self.charge_retained(&mut budget)?;
         Some(limit - budget.remaining())
+    }
+
+    /// Enable bounded metadata for a detached observation replica.
+    #[cfg(feature = "std")]
+    pub fn bound_replica_metadata(&mut self) {
+        self.parser.bound_osc(8192);
+        self.screen.screen.bound_replica_metadata();
     }
 
     #[cfg(feature = "std")]

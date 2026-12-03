@@ -333,6 +333,10 @@ pub(crate) struct Sequencer {
 }
 
 impl Sequencer {
+    pub(crate) fn cut(&self) -> CheckpointCut {
+        self.cut
+    }
+
     pub(crate) fn new(incarnation: u64) -> Self {
         Self { cut: CheckpointCut { incarnation, ..CheckpointCut::default() }, ended: false, journal: Weak::new() }
     }

@@ -447,7 +447,30 @@ zero observers there is no stream journal, replica, worker or polling loop.
 | Concurrent checkpoint construction | 1 per daemon; return `Busy` rather than queue unbounded requests |
 | Encoded checkpoint | 32 MiB maximum, chunked; `SnapshotTooLarge` leaves the ordinary pane/TUI working |
 | Aggregate daemon stream reservations | 128 MiB including journals, pending/in-flight buffers, checkpoint row/backing reservations, encoding allowance and metadata |
-| Reference consumer allocation | 64 MiB total for decoded terminal/sidecars, parser, incoming buffers and mutation scratch or overlap. Bootstrap and live replay charge before allocating; resize charges both grids and possible scrollback growth, and output charges bounded expansion from the record and retained continuation. |
+| Reference consumer allocation | 64 MiB total. Bootstrap decoding has a separate charge-before-allocation check within that ceiling. Live replay admits a worst-case capacity, not a prediction from output bytes. |
+
+Replica capacity charges two full copies of the primary and alternate
+grids plus primary history. Each row is charged at the maximum column width
+it can retain, for 32-byte cells, row backing and bounded metadata. The
+consumer checks this capacity at bootstrap and before resizing or accepting
+a history-policy record. It keeps a geometry high-water mark so a shrink
+does not undercount history at the old width or retained row containers.
+Changing the global history policy does not change an existing pane's
+engine capacity; use the larger value when checking the limit. A refused
+transition leaves the previous replica and cursor unchanged.
+
+Cells already store UTF-8 inline (22 bytes); further combining marks are
+dropped once the cell has no room for another scalar, so marks cannot
+allocate. tmux 3.8 also uses fixed inline UTF-8 storage (32 bytes). Bounded
+replicas retain at most eight hyperlink cells and sixteen tab spans per row,
+and 256 distinct live hyperlink payloads of at most 4 KiB each. A new
+attribute that does not fit is omitted; a tab still moves the cursor.
+tmux 3.8 also bounds links (a 1,024-byte URI cap and retirement of the oldest
+entry at 5,000 global entries); the observation replica does not evict a
+link still used by retained cells. These metadata limits apply only to the
+reference consumer, not the producing pane. Six MiB covers wire and
+parser/sidecar scratch, including the one-MiB pending input bound and
+8-KiB OSC continuation limit.
 
 An oversized canonical pane may be valid for the TUI but unavailable to stream
 v1. Reject it accurately; do not shrink its history or screen to meet the new

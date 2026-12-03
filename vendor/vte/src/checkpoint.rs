@@ -136,6 +136,8 @@ impl<const N: usize> Parser<N> {
             params,
             param,
             osc_raw: osc_raw.to_vec(),
+            osc_limit: None,
+            osc_overflow: false,
             osc_params,
             osc_num_params,
             ignoring,

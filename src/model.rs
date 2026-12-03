@@ -1162,11 +1162,7 @@ pub(crate) fn resize_parser_to_rect(parser: &mut Parser, rows: u16, cols: u16) -
     let blank_rows_below_cursor = screen
         .rows(0, old_cols.get())
         .skip(usize::from(cursor_row) + 1)
-        .collect::<Vec<_>>()
-        .iter()
-        .rev()
-        .take_while(|row| row.trim().is_empty())
-        .count();
+        .fold(0, |trailing, row| if row.trim().is_empty() { trailing + 1 } else { 0 });
     let keep_from = bottom_offset.saturating_sub(blank_rows_below_cursor as u16);
     parser.screen_mut().resize_with_visible_rows(
         NonZeroU16::new(rows.max(1)).unwrap(),

@@ -93,12 +93,57 @@ pub struct Screen {
 
     last_char: Option<char>,
     pub(crate) hyperlink: Option<Arc<String>>,
+    replica_links: Option<alloc::vec::Vec<Arc<String>>>,
+}
+
+const REPLICA_LINKS: usize = 256;
+const REPLICA_LINK_BYTES: usize = 4096;
+
+fn intern_replica_link(pool: &mut alloc::vec::Vec<Arc<String>>, link: Arc<String>) -> Option<Arc<String>> {
+    if link.capacity() > REPLICA_LINK_BYTES {
+        return None;
+    }
+    if let Some(existing) = pool.iter().find(|existing| existing.as_str() == link.as_str()) {
+        return Some(Arc::clone(existing));
+    }
+    if let Some(unused) = pool.iter_mut().find(|entry| Arc::strong_count(entry) == 1) {
+        *unused = Arc::clone(&link);
+    } else if pool.len() < REPLICA_LINKS {
+        pool.push(Arc::clone(&link));
+    } else {
+        return None;
+    }
+    Some(link)
 }
 
 impl Screen {
     #[cfg(feature = "std")]
-    pub(crate) fn history_growth_bytes(&self, rows: usize) -> Option<usize> {
-        self.grid.history_growth_bytes(rows)
+    pub(crate) fn replica_link_capacity() -> usize {
+        (REPLICA_LINKS + 1) * (REPLICA_LINK_BYTES + core::mem::size_of::<String>() + 3 * core::mem::size_of::<usize>())
+    }
+
+    /// Includes history rows retained at an earlier, wider geometry.
+    pub fn retained_width(&self) -> u16 {
+        self.grid.retained_width()
+    }
+
+    pub(crate) fn bound_replica_metadata(&mut self) {
+        let mut links = alloc::vec::Vec::with_capacity(REPLICA_LINKS);
+        let mut intern = |link| intern_replica_link(&mut links, link);
+        self.grid.bound_metadata(&mut intern);
+        self.alternate_grid.bound_metadata(&mut intern);
+        self.hyperlink = self.hyperlink.take().and_then(intern);
+        self.replica_links = Some(links);
+    }
+
+    pub(crate) fn set_hyperlink(&mut self, link: Option<Arc<String>>) {
+        self.hyperlink = match &mut self.replica_links {
+            Some(pool) => {
+                self.hyperlink = None;
+                link.and_then(|link| intern_replica_link(pool, link))
+            }
+            None => link,
+        };
     }
 
     #[cfg(feature = "std")]
@@ -107,6 +152,12 @@ impl Screen {
         self.alternate_grid.charge_retained(budget)?;
         if let Some(link) = &self.hyperlink {
             crate::row::Row::charge_link(link, budget)?;
+        }
+        if let Some(pool) = &self.replica_links {
+            budget.charge(pool.capacity() * core::mem::size_of::<Arc<String>>())?;
+            for link in pool {
+                crate::row::Row::charge_link(link, budget)?;
+            }
         }
         Some(())
     }
@@ -171,7 +222,7 @@ impl Screen {
         let hyperlink = if input.flag()? { Some(input.link()?) } else { None };
         Some(Self {
             grid, alternate_grid, attrs, saved_attrs, modes, mouse_protocol_mode,
-            mouse_protocol_encoding, cursor_style, last_char, hyperlink,
+            mouse_protocol_encoding, cursor_style, last_char, hyperlink, replica_links: None,
         })
     }
 
@@ -203,6 +254,7 @@ impl Screen {
 
             last_char: None,
             hyperlink: None,
+            replica_links: None,
         }
     }
 
@@ -1372,10 +1424,14 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // ESC c
     pub fn ris(&mut self) {
+        let replica = self.screen.replica_links.is_some();
         self.screen = Screen::new(
             self.screen.grid.size(),
             self.screen.grid.scrollback_capacity(),
         );
+        if replica {
+            self.screen.bound_replica_metadata();
+        }
     }
 
     // csi codes

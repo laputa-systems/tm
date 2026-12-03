@@ -12,6 +12,7 @@ pub struct Grid {
     origin_mode: bool,
     saved_origin_mode: bool,
     scrollback: Option<ScrollbackState>,
+    replica: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -31,16 +32,16 @@ pub enum Scrollback {
 }
 
 impl Grid {
-    #[cfg(feature = "std")]
-    pub(crate) fn history_growth_bytes(&self, rows: usize) -> Option<usize> {
-        let Some(history) = &self.scrollback else { return Some(0) };
-        let capacity = history.rows.capacity();
-        let len = history.rows.len().saturating_add(rows).min(history.capacity);
-        if len <= capacity {
-            return Some(0);
+    pub(crate) fn retained_width(&self) -> u16 {
+        self.scrollback.iter().flat_map(|history| &history.rows)
+            .map(crate::row::Row::cols).max().unwrap_or(0).max(self.size.cols())
+    }
+
+    pub(crate) fn bound_metadata(&mut self, mut intern: impl FnMut(alloc::sync::Arc<String>) -> Option<alloc::sync::Arc<String>>) {
+        self.replica = true;
+        for row in self.rows.iter_mut().chain(self.scrollback.iter_mut().flat_map(|history| &mut history.rows)) {
+            row.bound_metadata(&mut intern);
         }
-        len.checked_mul(2)?.max(4)
-            .checked_mul(2 * core::mem::size_of::<crate::row::Row>())
     }
 
     #[cfg(feature = "std")]
@@ -128,7 +129,7 @@ impl Grid {
         } else {
             None
         };
-        Some(Self { size, pos, saved_pos, rows, scroll_top, scroll_bottom, origin_mode, saved_origin_mode, scrollback })
+        Some(Self { size, pos, saved_pos, rows, scroll_top, scroll_bottom, origin_mode, saved_origin_mode, scrollback, replica: false })
     }
 
     pub fn new(size: Size, scrollback: Scrollback) -> Self {
@@ -151,15 +152,25 @@ impl Grid {
             origin_mode: false,
             saved_origin_mode: false,
             scrollback,
+            replica: false,
         }
     }
 
     pub fn allocate_rows(&mut self) {
         if self.rows.is_empty() {
+            let replica = self.replica;
             self.rows.resize_with(usize::from(self.size.rows()), || {
-                crate::row::Row::new(self.size.cols())
+                Self::new_row(self.size.cols(), replica)
             });
         }
+    }
+
+    fn new_row(cols: u16, replica: bool) -> crate::row::Row {
+        let mut row = crate::row::Row::new(cols);
+        if replica {
+            row.bound_metadata(Some);
+        }
+        row
     }
 
     pub fn clear(&mut self) {
@@ -194,7 +205,8 @@ impl Grid {
             scrollback.offset = 0;
         }
 
-        let new_row = || crate::row::Row::new(size.cols());
+        let replica = self.replica;
+        let new_row = || Self::new_row(size.cols(), replica);
         let diff = self.size.rows().abs_diff(size.rows());
         // `rows` might be empty if this is the alternate screen and the rows
         // haven't been allocated (Self::allocate_rows) yet.
@@ -928,7 +940,8 @@ impl Grid {
 
         // Number of to-be-removed rows.
         let num_removed = count.min(num_between);
-        let new_row = || crate::row::Row::new(self.size.cols());
+        let replica = self.replica;
+        let new_row = || Self::new_row(self.size.cols(), replica);
 
         if let Some(scrollback) =
             self.scrollback.as_mut().filter(|_| scrollback_enabled)
