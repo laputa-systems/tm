@@ -10,8 +10,10 @@ unlinked history does not grow a pointer per cell. Grid operations carry
 the metadata with the cell; overwrite and erasure drop it. Link text is
 shared and freed with the last reference. The engine does not open a link
 or emit it from the existing ANSI formatters.
+The patch also exposes indexed retained rows without moving the viewport,
+and stores intact horizontal tab spans alongside links for copy-mode reads.
 The vendored crate does not include the optional embedded I/O adapter or
 dependencies for unpublished upstream integration tests.
 
 Run the vendored engine tests with `cargo test --manifest-path vendor/vt100/Cargo.toml`.
-The OSC 8 tests live in `src/perform.rs`.
+The OSC 8 tests live in `src/perform.rs`; the tab metadata test is in `src/row.rs`.

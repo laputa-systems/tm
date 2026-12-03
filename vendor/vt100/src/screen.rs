@@ -713,6 +713,35 @@ impl Screen {
         self.grid().visible_row(row).map_or(&[], crate::row::Row::links)
     }
 
+    /// Returns a row indexed from the oldest retained row, independent of
+    /// the current viewport. The scrollback rows precede the drawing rows.
+    #[must_use]
+    pub fn retained_row(&self, index: usize) -> Option<crate::RetainedRow<'_>> {
+        self.grid().retained_row(index).map(|row| crate::RetainedRow {
+            cells: row.as_cells(),
+            hyperlinks: row.links(),
+            wrapped: row.wrapped(),
+        })
+    }
+
+    /// Returns the text of one retained row up to the current screen width.
+    #[must_use]
+    pub fn retained_row_text(&self, index: usize) -> Option<String> {
+        let row = self.grid().retained_row(index)?;
+        let mut text = String::new();
+        row.write_contents(&mut text, 0, self.size().1.get(), false);
+        Some(text)
+    }
+
+    /// Returns retained row text with intact horizontal tabs preserved.
+    #[must_use]
+    pub fn retained_row_copy_text(&self, index: usize) -> Option<String> {
+        let row = self.grid().retained_row(index)?;
+        let mut text = String::new();
+        row.write_copy_contents(&mut text, self.size().1.get());
+        Some(text)
+    }
+
     /// Returns whether the text in row `row` should wrap to the next line.
     #[must_use]
     pub fn row_wrapped(&self, row: u16) -> bool {
@@ -997,15 +1026,10 @@ impl Screen {
         let attrs = self.attrs;
         let row = self.grid_mut().drawing_row_mut(base_pos.row).unwrap();
 
-        if base_pos.col > 0 {
-            let prev_cell = row.get_mut(base_pos.col - 1)
-                // pos.row is assumed valid, and pos.col was just
-                // checked to be greater than 0.
-                .unwrap();
-            if prev_cell.is_wide() {
-                prev_cell.clear(*prev_cell.attrs());
-                row.set_hyperlink(base_pos.col - 1, None);
-            }
+        if base_pos.col > 0 && row.get(base_pos.col - 1).unwrap().is_wide() {
+            let prev_cell = row.get_mut(base_pos.col - 1).unwrap();
+            prev_cell.clear(*prev_cell.attrs());
+            row.set_hyperlink(base_pos.col - 1, None);
         }
 
         if cell_was_wide && !cell_is_wide {
