@@ -11,7 +11,10 @@ libc = "0.2"
 rustc-hash = "2"
 rustix = { version = "1.1.4", features = ["termios"] }
 unicode-width = "0.2"
-vt100 = "0.18.1"
+vt100 = "=0.18.1"
+
+[patch.crates-io]
+vt100 = { path = "vendor/vt100" }
 
 [dev-dependencies]
 laputa-ptytest = "0.5"
