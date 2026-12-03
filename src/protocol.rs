@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 use crate::model::Size;
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_RENDER_BYTES: usize = MAX_FRAME - 5;
 const MAX_COMMAND_ARGUMENTS: usize = 1024;
 pub(crate) const PROTOCOL_VERSION: u32 = 0x544d_000d;
 
@@ -1322,10 +1323,7 @@ pub(crate) fn write_server_message(
             payload.push(*status);
             put_bytes(&mut payload, bytes);
         }
-        ServerMessage::Render(bytes) => {
-            payload.push(2);
-            put_bytes(&mut payload, bytes);
-        }
+        ServerMessage::Render(bytes) => return write_render(stream, bytes),
         ServerMessage::Restore(bytes) => {
             payload.push(4);
             put_bytes(&mut payload, bytes);
@@ -1333,6 +1331,19 @@ pub(crate) fn write_server_message(
         ServerMessage::Closed => payload.push(3),
     }
     write_frame(stream, &payload)
+}
+
+pub(crate) fn write_render(stream: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() > MAX_RENDER_BYTES {
+        return Err(invalid_data("frame is too large"));
+    }
+    let len = bytes.len() as u32;
+    let mut header = [0; 9];
+    header[..4].copy_from_slice(&(len + 5).to_le_bytes());
+    header[4] = 2;
+    header[5..].copy_from_slice(&len.to_le_bytes());
+    stream.write_all(&header)?;
+    stream.write_all(bytes)
 }
 
 pub(crate) fn read_server_message(stream: &mut impl Read) -> io::Result<ServerMessage> {

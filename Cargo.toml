@@ -19,6 +19,7 @@ rustybench = "0.6"
 
 [features]
 parity = []
+render-bench = []
 
 [[bin]]
 name = "tm"
@@ -70,6 +71,7 @@ required-features = ["parity"]
 name = "tm_performance"
 path = "benches/tm_performance.rs"
 harness = false
+required-features = ["render-bench"]
 
 [profile.dev]
 incremental = false

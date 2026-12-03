@@ -679,7 +679,7 @@ impl Pane {
         &mut self,
         options: CopyModeOptions<'_>,
         prompt_history: &[Vec<u8>],
-        source: Option<CopySource>,
+        mut source: Option<CopySource>,
         history_limit: usize,
     ) {
         let raw_output = source.as_ref().map_or_else(
@@ -705,6 +705,15 @@ impl Pane {
             options,
             &raw_output,
         ));
+        if let (Some(source), Some(mut parser)) = (&mut source, source_parser) {
+            parser.screen_mut().set_scrollback(0);
+            source.parser = Some(CopySourceParser {
+                rows: self.rect.rows.max(1),
+                cols: self.rect.cols.max(1),
+                history_limit,
+                parser,
+            });
+        }
         self.copy_source = source;
         if let Some(mode) = self.copy_mode.as_mut() {
             mode.set_prompt_history(prompt_history);

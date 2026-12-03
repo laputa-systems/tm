@@ -60,7 +60,7 @@ install: release
 	fi
 
 perf:
-	cargo bench --bench tm_performance -- --sample-count 20 --sample-size 10 --format terse
+	cargo bench --features render-bench --bench tm_performance -- --sample-count 20 --sample-size 10 --format terse
 
 .PHONY: clean
 clean:

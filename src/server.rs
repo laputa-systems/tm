@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,7 +33,7 @@ use crate::model::{Axis, CopySource, CopySourceParser, EdgeMove, Pane, Rect, Ses
 use crate::protocol::{
     ClientMessage, OptionFlags, PROTOCOL_VERSION, PaneDirection, PaneListScope, Request,
     ServerMessage, WindowStep,
-    read_client_message, read_request, read_version, write_server_message, write_version,
+    read_client_message, read_request, read_version, write_render, write_server_message, write_version,
 };
 use crate::options::{
     OptionNameError, OptionTable, level_of_global_table, match_option, option_spec,
@@ -40,6 +41,12 @@ use crate::options::{
 };
 use crate::pty::Pty;
 use crate::terminal;
+
+mod render;
+
+use render::{AttachEncoder, DisplayFrame, DisplayModes, DisplaySnapshot, Effect, Effects};
+#[cfg(test)]
+use render::render_screen_delta;
 
 type SharedState = Arc<Mutex<ServerState>>;
 type CommandResult = Result<String, String>;
@@ -835,6 +842,10 @@ fn attach_client(
     term: String,
     caller_pane: Option<u64>,
 ) {
+    let input_stream = match stream.try_clone() {
+        Ok(stream) => Arc::new(stream),
+        Err(_) => return,
+    };
     let (_session_id, client_id) = match shared.lock() {
         Ok(mut state) => match state.register_client_in_caller_context(
             target.as_deref(),
@@ -842,9 +853,12 @@ fn attach_client(
             &term,
             caller_pane,
         ) {
-            Ok(client) => {
+            Ok((session_id, client_id)) => {
+                if let Some(client) = state.clients.get_mut(&client_id) {
+                    client.effect_stream = Some(Arc::clone(&input_stream));
+                }
                 state.mark_render_dirty();
-                client
+                (session_id, client_id)
             }
             Err(error) => {
                 let _ = write_server_message(
@@ -878,19 +892,20 @@ fn attach_client(
     )
     .is_err()
     {
+        if let Ok(mut state) = shared.lock() {
+            state.remove_client_with_reflow(client_id);
+            state.mark_render_dirty();
+        }
         return;
     }
 
-    let mut input_stream = match stream.try_clone() {
-        Ok(stream) => stream,
-        Err(_) => return,
-    };
     let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let input_alive = Arc::clone(&alive);
     let input_state = Arc::clone(&shared);
     thread::Builder::new()
         .name("tm-attach-input".to_owned())
         .spawn(move || {
+            let mut input_stream = input_stream.as_ref();
             while input_alive.load(std::sync::atomic::Ordering::Acquire) {
                 let message = match read_client_message(&mut input_stream) {
                     Ok(message) => message,
@@ -936,13 +951,8 @@ fn attach_client(
         })
         .ok();
 
-    let mut previous = Vec::new();
-    let mut terminal = vt100::Parser::new(NonZeroU16::new(size.rows().max(1)).unwrap(), NonZeroU16::new(size.cols().max(1)).unwrap(), 10_000);
-    let mut previous_screen = None;
-    let mut last_size = None;
+    let mut encoder = AttachEncoder::default();
     let mut observed_revision = None;
-    let mut observed_forced_sync_revision = None;
-    let mut observed_chrome = None;
     let mut last_render_at = Instant::now()
         .checked_sub(Duration::from_millis(16))
         .unwrap_or_else(Instant::now);
@@ -952,13 +962,16 @@ fn attach_client(
                 let Some(client) = state.clients.get(&client_id) else {
                     break None;
                 };
-                if client.detach_requested {
+                if client.detach_requested || client.effects.overflowed {
                     break None;
                 }
                 let session_id = client.session_id;
                 let render_size = client.size;
                 let revision = state.render_revision;
-                if observed_revision == Some(revision) && last_size == Some(render_size) {
+                if observed_revision == Some(revision)
+                    && !encoder.needs_clear(render_size, false)
+                    && client.effects.front(revision).is_none()
+                {
                     state = match RENDER_WAKE.wait(state) {
                         Ok(state) => state,
                         Err(_) => break None,
@@ -984,85 +997,36 @@ fn attach_client(
                     .clients
                     .get_mut(&client_id)
                     .is_some_and(|client| std::mem::take(&mut client.redraw_requested));
-                let clear_screen = redraw || last_size != Some(render_size);
-                let Some(full_render) =
-                    state.render_session_with_clear(session_id, Some(client_id), clear_screen)
+                let clear_screen = encoder.needs_clear(render_size, redraw);
+                let Some((frame, effect_id)) = state.prepare_attach_frame(session_id, client_id, clear_screen)
                 else {
                     break None;
                 };
-                let chrome = state
-                    .clients
-                    .get(&client_id)
-                    .map(|client| client.chrome_observation.clone())
-                    .unwrap_or_default();
-                break Some((full_render, render_size, revision, state.forced_sync_revision, chrome, redraw));
+                break Some((frame, effect_id, render_size, revision, redraw));
             },
             Err(_) => None,
         };
-        let Some((full_render, render_size, render_revision, forced_sync_revision, chrome, redraw)) =
-            next_render
-        else {
+        let Some((frame, effect_id, render_size, render_revision, redraw)) = next_render else {
             break;
         };
-        // Keep the revision observed before rendering. Rendering consumes
-        // one-shot state such as messages and clipboard notifications; those
-        // mutations intentionally make the next loop produce a follow-up
-        // frame.
         observed_revision = Some(render_revision);
-        let chrome_redrawn = observed_forced_sync_revision != Some(forced_sync_revision)
-            || observed_chrome.as_ref() != Some(&chrome);
-        observed_forced_sync_revision = Some(forced_sync_revision);
-        observed_chrome = Some(chrome);
         last_render_at = Instant::now();
-        if redraw || last_size != Some(render_size) {
-            terminal = vt100::Parser::new(NonZeroU16::new(render_size.rows().max(1)).unwrap(), NonZeroU16::new(render_size.cols().max(1)).unwrap(), 10_000);
-            previous_screen = None;
-            previous.clear();
-            last_size = Some(render_size);
+        if encoder
+            .deliver(frame, render_size, redraw, |bytes| {
+                write_render(&mut stream, bytes)?;
+                stream.flush()
+            })
+            .is_err()
+        {
+            let _ = stream.shutdown(Shutdown::Both);
+            break;
         }
-        let render = if previous_screen.is_none() {
-            terminal.process(&full_render);
-            previous_screen = Some(terminal.screen().clone());
-            full_render
-        } else {
-            let before = terminal.screen().clone();
-            terminal.process(&full_render);
-            let after = terminal.screen().clone();
-            // Screen diffs cannot carry OSC/DCS side effects (for example an
-            // OSC 52 clipboard update), so preserve the complete non-clearing
-            // frame whenever one is present.
-            let delta = if full_render
-                .windows(2)
-                .any(|window| window == b"\x1b]" || window == b"\x1bP")
-                || full_render.contains(&0x07)
-            {
-                Err(())
-            } else {
-                render_screen_delta(&before, &after)
-            };
-            previous_screen = Some(after);
-            match delta {
-                Ok(Some(delta)) if chrome_redrawn && full_render.starts_with(terminal::SYNC_BEGIN) => {
-                    let mut bracketed = terminal::SYNC_BEGIN.to_vec();
-                    bracketed.extend_from_slice(&delta);
-                    bracketed.extend_from_slice(terminal::SYNC_END);
-                    bracketed
-                }
-                Ok(Some(delta)) => delta,
-                Ok(None) => Vec::new(),
-                Err(()) => full_render,
-            }
-        };
-        if !render.is_empty() && render != previous {
-            if write_server_message(&mut stream, &ServerMessage::Render(render.clone())).is_err() {
-                break;
-            }
-            let _ = stream.flush();
-            previous = render;
+        if let Some(id) = effect_id && let Ok(mut state) = shared.lock() {
+            state.acknowledge_effect(client_id, id);
         }
     }
     alive.store(false, std::sync::atomic::Ordering::Release);
-    if let Ok(mut state) = shared.lock() {
+    let restore = if let Ok(mut state) = shared.lock() {
         let restore = state
             .pending_restores
             .remove(&client_id)
@@ -1071,11 +1035,14 @@ fn attach_client(
                 restore.extend(state.client_exit_message(client_id));
                 restore
             });
-        if !restore.is_empty() {
-            let _ = write_server_message(&mut stream, &ServerMessage::Restore(restore));
-        }
         state.remove_client_with_reflow(client_id);
         state.mark_render_dirty();
+        restore
+    } else {
+        Vec::new()
+    };
+    if !restore.is_empty() {
+        let _ = write_server_message(&mut stream, &ServerMessage::Restore(restore));
     }
     let _ = write_server_message(&mut stream, &ServerMessage::Closed);
 }
@@ -1117,6 +1084,7 @@ struct ServerState {
     prompt_history: HashMap<String, Vec<String>>,
     last_message: Option<String>,
     last_message_token: u64,
+    #[cfg(test)]
     clipboard_pending: Option<Vec<u8>>,
     table_bindings: HashMap<(String, Vec<u8>), ConfigBinding>,
     mouse_bindings: HashMap<(String, String), ConfigBinding>,
@@ -1134,16 +1102,16 @@ struct ServerState {
 /// startup or PTY scheduling. The returned frame is the same byte stream sent
 /// to an attached client after pane state has been parsed.
 #[doc(hidden)]
-#[allow(dead_code)]
+#[cfg(any(test, feature = "render-bench"))]
 pub struct RenderBenchmark {
     state: ServerState,
     session_id: u64,
     client_id: u64,
-    terminal: vt100::Parser,
-    previous_screen: Option<vt100::Screen>,
+    size: Size,
+    encoder: AttachEncoder,
 }
 
-#[allow(dead_code)]
+#[cfg(any(test, feature = "render-bench"))]
 impl RenderBenchmark {
     #[doc(hidden)]
     pub fn new(cols: u16, rows: u16, pane_count: usize) -> Self {
@@ -1201,12 +1169,13 @@ impl RenderBenchmark {
             state,
             session_id,
             client_id,
-            terminal: vt100::Parser::new(NonZeroU16::new(size.rows()).unwrap(), NonZeroU16::new(size.cols()).unwrap(), 10_000),
-            previous_screen: None,
+            size,
+            encoder: AttachEncoder::default(),
         }
     }
 
     #[doc(hidden)]
+    #[cfg(feature = "render-bench")]
     pub fn enter_copy_mode_with_history(&mut self, history_rows: usize) {
         let pane = &mut self.state.sessions[0].windows[0].panes[0];
         for row in 0..history_rows {
@@ -1229,36 +1198,54 @@ impl RenderBenchmark {
     }
 
     #[doc(hidden)]
+    #[cfg(feature = "render-bench")]
     pub fn render_frame(&mut self) -> Vec<u8> {
-        self.state
-            .render_session(self.session_id, Some(self.client_id))
-            .expect("render benchmark session")
+        self.render(true)
     }
 
     #[doc(hidden)]
     pub fn render_delta_frame(&mut self) -> Vec<u8> {
-        let full = self
+        self.render(false)
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "render-bench")]
+    pub fn update_pane(&mut self, byte: u8) {
+        self.state.sessions[0].windows[0].panes[0]
+            .parser
+            .process(&[b'\r', byte]);
+        self.state.mark_pane_output_dirty();
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "render-bench")]
+    pub fn ring_bell(&mut self) {
+        let revision = self.state.render_revision;
+        self.state.clients.get_mut(&self.client_id).expect("benchmark client")
+            .enqueue_effect(Effect::Bell, revision);
+        self.state.mark_forced_sync_dirty();
+    }
+
+    fn render(&mut self, redraw: bool) -> Vec<u8> {
+        let (frame, effect_id) = self
             .state
-            .render_session_with_clear(
+            .prepare_attach_frame(
                 self.session_id,
-                Some(self.client_id),
-                self.previous_screen.is_none(),
+                self.client_id,
+                self.encoder.needs_clear(self.size, redraw),
             )
             .expect("render benchmark session");
-        if self.previous_screen.is_none() {
-            self.terminal.process(&full);
-            self.previous_screen = Some(self.terminal.screen().clone());
-            return full;
+        let mut output = Vec::new();
+        self.encoder
+            .deliver(frame, self.size, redraw, |bytes| {
+                output.extend_from_slice(bytes);
+                Ok(())
+            })
+            .expect("deliver render benchmark frame");
+        if let Some(id) = effect_id {
+            self.state.acknowledge_effect(self.client_id, id);
         }
-        let before = self.terminal.screen().clone();
-        self.terminal.process(&full);
-        let after = self.terminal.screen().clone();
-        self.previous_screen = Some(after.clone());
-        match render_screen_delta(&before, &after) {
-            Ok(Some(delta)) => delta,
-            Ok(None) => Vec::new(),
-            Err(()) => full,
-        }
+        output
     }
 }
 
@@ -1345,9 +1332,8 @@ struct AttachedClient {
     modes: terminal::TerminalModes,
     detach_requested: bool,
     redraw_requested: bool,
-    bell_pending: bool,
-    chrome_observation: Vec<u8>,
-    clipboard: Option<Vec<u8>>,
+    effects: Effects,
+    effect_stream: Option<Arc<UnixStream>>,
     prefix_pending: bool,
     key_buffer: Vec<u8>,
     key_events: Vec<DecodedKey>,
@@ -1374,6 +1360,22 @@ struct AttachedClient {
     buffer_mode: Option<BufferMode>,
     client_mode: Option<ClientMode>,
     panes_mode: Option<PaneDisplayMode>,
+}
+
+impl AttachedClient {
+    fn close_for_effect_overflow(&mut self) {
+        self.effects.overflowed = true;
+        if let Some(stream) = &self.effect_stream {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn enqueue_effect(&mut self, effect: Effect, revision: u64) {
+        self.effects.enqueue(effect, revision);
+        if self.effects.overflowed {
+            self.close_for_effect_overflow();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1897,6 +1899,7 @@ impl ServerState {
             prompt_history: HashMap::new(),
             last_message: None,
             last_message_token: 0,
+            #[cfg(test)]
             clipboard_pending: None,
             table_bindings: HashMap::new(),
             mouse_bindings: HashMap::new(),
@@ -1915,6 +1918,7 @@ impl ServerState {
         {
             gate.begin_close(SocketAfterClose::Leave);
         }
+        self.sync_client_focuses();
         self.mark_pane_output_dirty();
     }
 
@@ -2533,13 +2537,7 @@ impl ServerState {
         }
     }
 
-    fn desired_terminal_modes(&self, term: &str, session_id: u64) -> terminal::TerminalModes {
-        let features = self
-            .global_options
-            .get("terminal-features")
-            .map(String::as_str)
-            .unwrap_or("");
-        let capabilities = terminal::Capabilities::for_term(term, features);
+    fn desired_terminal_modes(&self, capabilities: &terminal::Capabilities, session_id: u64) -> terminal::TerminalModes {
         let active = self
             .sessions
             .iter()
@@ -2639,6 +2637,7 @@ impl ServerState {
         }
     }
 
+    #[cfg(any(test, feature = "render-bench"))]
     fn register_client(&mut self, target: Option<&str>, size: Size) -> Result<(u64, u64), String> {
         self.register_client_with_term(target, size, "tmux-256color")
     }
@@ -2666,9 +2665,8 @@ impl ServerState {
                 terminal_focused: true,
                 detach_requested: false,
                 redraw_requested: false,
-                bell_pending: false,
-                chrome_observation: Vec::new(),
-                clipboard: None,
+                effects: Effects::default(),
+                effect_stream: None,
                 prefix_pending: false,
                 key_buffer: Vec::new(),
                 key_events: Vec::new(),
@@ -3023,6 +3021,14 @@ impl ServerState {
             && let Some(client) = self.clients.get_mut(&client_id)
         {
             client.focused_pane = Some(active_id);
+        }
+    }
+
+    fn sync_client_focuses(&mut self) {
+        let mut ids = self.clients.keys().copied().collect::<Vec<_>>();
+        ids.sort_unstable();
+        for client_id in ids {
+            self.sync_client_focus(client_id);
         }
     }
 
@@ -3798,10 +3804,11 @@ impl ServerState {
             }
             let history_limit = self.history_limit;
             if let Some(pane) = self.find_pane_mut(pane_id) {
-                let source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
+                let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
                 if let Some(mode) = pane.copy_mode.as_mut() {
                     let parser = source_parser
-                        .map_or(&mut pane.parser, |parser| parser);
+                        .as_deref_mut()
+                    .unwrap_or(&mut pane.parser);
                     mode.mouse_position(parser, local_row, local_col, false, false);
                 }
             }
@@ -3855,10 +3862,11 @@ impl ServerState {
         if release && dragging {
             let history_limit = self.history_limit;
             if let Some(pane) = self.find_pane_mut(pane_id) {
-                let source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
+                let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
                 if let Some(mode) = pane.copy_mode.as_mut() {
                     let parser = source_parser
-                        .map_or(&mut pane.parser, |parser| parser);
+                        .as_deref_mut()
+                    .unwrap_or(&mut pane.parser);
                     mode.mouse_position(parser, local_row, local_col, false, true);
                 }
             }
@@ -3880,10 +3888,11 @@ impl ServerState {
         }
         let history_limit = self.history_limit;
         if let Some(pane) = self.find_pane_mut(pane_id) {
-            let source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
+            let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
             if let Some(mode) = pane.copy_mode.as_mut() {
                 let parser = source_parser
-                    .map_or(&mut pane.parser, |parser| parser);
+                    .as_deref_mut()
+                    .unwrap_or(&mut pane.parser);
                 if !motion && !release && pane_in_copy_mode {
                     mode.mouse_down_position(parser, local_row, local_col);
                 } else {
@@ -5629,10 +5638,11 @@ impl ServerState {
             mode.set_line_number_mode(line_number_mode);
         }
         if page && let Some(pane) = self.find_pane_mut(pane_id) {
-            let source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
+            let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
             if let Some(mode) = pane.copy_mode.as_mut() {
                 let parser = source_parser
-                    .map_or(&mut pane.parser, |parser| parser);
+                    .as_deref_mut()
+                    .unwrap_or(&mut pane.parser);
                 let _ = mode.execute(parser, CopyAction::PageUp, 1);
             }
         }
@@ -6252,9 +6262,10 @@ impl ServerState {
                 return Err("not in a mode".to_owned());
             };
             let source_active = pane.copy_source.is_some();
-            let source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
+            let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
             let parser = source_parser
-                .map_or(&mut pane.parser, |parser| parser);
+                .as_deref_mut()
+                    .unwrap_or(&mut pane.parser);
             let action_result = mode.execute(parser, action, repeat);
             pane.copy_prompt_history = mode.prompt_history().to_vec();
             let result = action_result.copied;
@@ -6273,6 +6284,7 @@ impl ServerState {
             }
             if action_result.exit {
                 parser.screen_mut().set_scrollback(0);
+                drop(source_parser);
                 pane.copy_source = None;
             } else {
                 pane.copy_mode = Some(mode);
@@ -6295,17 +6307,25 @@ impl ServerState {
                     .get("set-clipboard")
                     .is_some_and(|value| matches!(value.as_str(), "on" | "external"))
             {
-                self.clipboard_pending = Some(data.clone());
+                #[cfg(test)]
+                {
+                    self.clipboard_pending = Some(data.clone());
+                }
                 let features = self
                     .global_options
                     .get("terminal-features")
                     .cloned()
                     .unwrap_or_default();
+                let encoded = clipboard_effect(&data);
                 for client in self.clients.values_mut() {
                     if terminal::Capabilities::for_term(&client.term, &features).clipboard {
-                        client.clipboard = Some(data.clone());
+                        match &encoded {
+                            Some(effect) => client.enqueue_effect(effect.clone(), self.render_revision),
+                            None => client.close_for_effect_overflow(),
+                        }
                     }
                 }
+                self.mark_pane_output_dirty();
             }
             if let Some(command) = pipe_command.map(|command| {
                 if command.is_empty() {
@@ -9304,475 +9324,81 @@ impl ServerState {
         Ok(String::new())
     }
 
+    fn display_snapshot(&self, session_id: u64, client_id: Option<u64>) -> Option<DisplaySnapshot<'_>> {
+        let session = self.sessions.iter().find(|session| session.id == session_id)?;
+        let window = session.active_window()?;
+        let client = client_id.and_then(|id| self.clients.get(&id));
+        let modes = client.map(|client| {
+            let features = self.global_options.get("terminal-features").map_or("", String::as_str);
+            let capabilities = terminal::Capabilities::for_term(&client.term, features);
+            DisplayModes {
+                previous: client.modes,
+                desired: self.desired_terminal_modes(&capabilities, client.session_id),
+                capabilities,
+            }
+        });
+        Some(DisplaySnapshot {
+            session,
+            window,
+            client,
+            options: &self.global_options,
+            message: self.last_message.as_deref(),
+            history_limit: self.history_limit,
+            modes,
+            forced_sync_revision: self.forced_sync_revision,
+        })
+    }
+
+    fn prepare_attach_frame(
+        &mut self,
+        session_id: u64,
+        client_id: u64,
+        clear: bool,
+    ) -> Option<(DisplayFrame, Option<u64>)> {
+        let snapshot = self.display_snapshot(session_id, Some(client_id))?;
+        let effect = snapshot.client?.effects.front(self.render_revision);
+        let effect_id = effect.map(|record| record.id);
+        let frame = snapshot.compose(clear, effect.map(|record| record.effect.bytes()));
+        let client = self.clients.get_mut(&client_id)?;
+        if let Some(id) = effect_id {
+            client.effects.begin_delivery(id);
+        }
+        if let Some(modes) = frame.modes {
+            // Restore must also cover a mode change in a write that is in flight.
+            client.modes = modes;
+        }
+        Some((frame, effect_id))
+    }
+
+    fn acknowledge_effect(&mut self, client_id: u64, id: u64) {
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            client.effects.delivered(id);
+        }
+    }
+
+    #[cfg(test)]
     fn render_session(&mut self, session_id: u64, client_id: Option<u64>) -> Option<Vec<u8>> {
         self.render_session_with_clear(session_id, client_id, true)
     }
 
+    #[cfg(test)]
     fn render_session_with_clear(
         &mut self,
         session_id: u64,
         client_id: Option<u64>,
-        clear_screen: bool,
+        clear: bool,
     ) -> Option<Vec<u8>> {
-        if !self.sessions.iter().any(|session| session.id == session_id) {
-            return None;
-        }
-        if let Some(client_id) = client_id {
-            self.sync_client_focus(client_id);
-        }
-        let client_prefix = client_id
-            .and_then(|client_id| self.clients.get(&client_id))
-            .is_some_and(|client| client.prefix_pending);
-        let tree_mode = client_id
-            .and_then(|client_id| self.clients.get(&client_id))
-            .and_then(|client| client.tree_mode.clone());
-        let buffer_mode = client_id
-            .and_then(|client_id| self.clients.get(&client_id))
-            .and_then(|client| client.buffer_mode.clone());
-        let client_mode = client_id
-            .and_then(|client_id| self.clients.get(&client_id))
-            .and_then(|client| client.client_mode.clone());
-        let panes_mode = client_id
-            .and_then(|client_id| self.clients.get(&client_id))
-            .and_then(|client| client.panes_mode.clone());
-        let (copy_prompt_message, copy_prompt_cursor) = client_id
-            .and_then(|client_id| {
-                let session_id = self.clients.get(&client_id)?.session_id;
-                self.sessions
-                    .iter()
-                    .find(|session| session.id == session_id)
-                    .and_then(|session| session.active_window())
-                    .and_then(|window| window.active())
-                    .and_then(|pane| pane.copy_mode.as_ref())
-                    .map(|mode| (mode.prompt_display(), mode.prompt_cursor_display()))
-            })
-            .unwrap_or((None, None));
-        let pane_prompt_message = client_id.and_then(|client_id| {
-            self.clients
-                .get(&client_id)
-                .and_then(|client| client.prompt.as_ref())
-                .filter(|prompt| prompt.pane)
-                .map(|prompt| format!("{}{}", prompt.label, display_prompt_input(&prompt.input)))
-        });
-        let pane_prompt_cursor = client_id.and_then(|client_id| {
-            self.clients
-                .get(&client_id)
-                .and_then(|client| client.prompt.as_ref())
-                .filter(|prompt| prompt.pane)
-                .map(AttachedPrompt::cursor_display)
-        });
-        let (mode_output, sync_begin, sync_end) = if let Some(client_id) = client_id {
-            let info = self
-                .clients
-                .get(&client_id)
-                .map(|client| (client.term.clone(), client.modes, client.session_id));
-            if let Some((term, previous, session_id)) = info {
-                let features = self
-                    .global_options
-                    .get("terminal-features")
-                    .cloned()
-                    .unwrap_or_default();
-                let capabilities = terminal::Capabilities::for_term(&term, &features);
-                let desired = self.desired_terminal_modes(&term, session_id);
-                let mut bytes = Vec::new();
-                terminal::mode_diff(previous, desired, &capabilities, &mut bytes);
-                if let Some(client) = self.clients.get_mut(&client_id) {
-                    client.modes = desired;
-                }
-                (bytes, capabilities.sync_begin, capabilities.sync_end)
-            } else {
-                (Vec::new(), None, None)
+        if let Some(id) = client_id {
+            let (frame, effect) = self.prepare_attach_frame(session_id, id, clear)?;
+            if let Some(effect_id) = effect {
+                self.acknowledge_effect(id, effect_id);
             }
+            Some(frame.bytes)
         } else {
-            (Vec::new(), None, None)
-        };
-        let session = self
-            .sessions
-            .iter_mut()
-            .find(|session| session.id == session_id)?;
-        let mut status_output = Vec::new();
-        let message = self.last_message.clone();
-        let prompt_message = client_id
-            .and_then(|client_id| {
-                self.clients.get(&client_id).and_then(|client| {
-                    client
-                        .prompt
-                        .as_ref()
-                        .filter(|prompt| !prompt.pane)
-                        .map(|prompt| {
-                            format!("{}{}", prompt.label, display_prompt_input(&prompt.input))
-                        })
-                })
-            })
-            .or(copy_prompt_message);
-        let status_prompt_cursor = if message.is_none()
-            && !self
-                .global_options
-                .get("status")
-                .is_some_and(|value| !parse_on_off(value).unwrap_or(true))
-        {
-            client_id
-                .and_then(|client_id| {
-                    self.clients.get(&client_id).and_then(|client| {
-                        client
-                            .prompt
-                            .as_ref()
-                            .filter(|prompt| !prompt.pane)
-                            .map(AttachedPrompt::cursor_display)
-                    })
-                })
-                .or(copy_prompt_cursor)
-        } else {
-            None
-        };
-        if let Some(status_window) = session
-            .windows
-            .iter()
-            .find(|window| window.index == session.active_window)
-        {
-            render_status_line(
-                &mut status_output,
-                session,
-                status_window,
-                client_prefix,
-                &self.global_options,
-                message.as_deref(),
-                prompt_message.as_deref(),
-            );
+            let effect = self.clipboard_pending.take().and_then(|data| clipboard_effect(&data));
+            let snapshot = self.display_snapshot(session_id, None)?;
+            Some(snapshot.compose(clear, effect.as_ref().map(Effect::bytes)).bytes)
         }
-        let window = session
-            .windows
-            .iter_mut()
-            .find(|window| window.index == session.active_window)?;
-        let history_limit = self.history_limit;
-        let mut output = Vec::new();
-        if let Some(begin) = sync_begin {
-            output.extend_from_slice(begin);
-        }
-        output.extend(mode_output);
-        let clipboard = match client_id {
-            Some(client_id) => self
-                .clients
-                .get_mut(&client_id)
-                .and_then(|client| client.clipboard.take()),
-            None => self
-                .clipboard_pending
-                .take(),
-        };
-        let bell = client_id
-            .and_then(|client_id| self.clients.get_mut(&client_id))
-            .is_some_and(|client| std::mem::take(&mut client.bell_pending));
-        let consumed_one_shot_state = message.is_some() || clipboard.is_some();
-        if clear_screen {
-            output.extend_from_slice(b"\x1b[?25l\x1b[2J\x1b[H\x1b[0m");
-        } else {
-            output.extend_from_slice(b"\x1b[?25l\x1b[H\x1b[0m");
-        }
-        if let Some(data) = clipboard {
-            output.extend_from_slice(b"\x1b]52;;");
-            output.extend_from_slice(base64_encode(&data).as_bytes());
-            output.push(0x07);
-        }
-        if bell {
-            output.push(0x07);
-        }
-        for pane in &mut window.panes {
-            let content_rect =
-                pane_content_rect(pane, &window.options, &self.global_options, history_limit);
-            let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
-            let copy_cursor = pane.copy_mode.as_mut().map(|mode| {
-                let parser = source_parser
-                    .as_deref_mut()
-                    .map_or(&mut pane.parser, |parser| parser);
-                let (row, col) = mode.cursor_viewport(parser);
-                let viewport_start = mode.viewport_start(parser);
-                (row, col, mode.hide_position, viewport_start)
-            });
-            if let Some((cursor_row, cursor_col, hide_position, viewport_start)) = copy_cursor {
-                let parser = source_parser
-                    .as_deref_mut()
-                    .map_or(&mut pane.parser, |parser| parser);
-                let screen = parser.screen();
-                let lines = screen.rows(0, content_rect.cols).collect::<Vec<_>>();
-                let styles = (0..content_rect.rows)
-                    .map(|row| {
-                        (0..content_rect.cols)
-                            .map(|col| {
-                                screen
-                                    .cell(row, col)
-                                    .map(CellStyle::from_cell)
-                                    .unwrap_or_default()
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>();
-                let style_at = |row: u16, col: usize| {
-                    styles
-                        .get(usize::from(row))
-                        .and_then(|row| row.get(col))
-                        .copied()
-                        .unwrap_or_default()
-                };
-                let mut cell_style = CellStyle::default();
-                for row in 0..content_rect.rows {
-                    output.extend_from_slice(
-                        format!("\x1b[{};{}H", content_rect.y + row + 1, content_rect.x + 1)
-                            .as_bytes(),
-                    );
-                    let line = lines
-                        .get(usize::from(row))
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    let logical_row = viewport_start + usize::from(row);
-                    let line_number_width = pane
-                        .copy_mode
-                        .as_mut()
-                        .filter(|mode| mode.line_numbers)
-                        .map_or(0, |mode| {
-                            let parser = source_parser
-                                .as_deref_mut()
-                                .map_or(&mut pane.parser, |parser| parser);
-                            copy_mode_line_number_width_from_mode(mode, parser)
-                        });
-                    if line_number_width > 0 {
-                        output.extend_from_slice(b"\x1b[2m");
-                        output.extend_from_slice(
-                            format!(
-                                "{:>width$} ",
-                                pane.copy_mode.as_ref().map_or_else(
-                                    || logical_row.saturating_add(1),
-                                    |mode| { mode.line_number_value(logical_row) }
-                                ),
-                                width = line_number_width.saturating_sub(1)
-                            )
-                            .as_bytes(),
-                        );
-                        output.extend_from_slice(b"\x1b[0m");
-                    }
-                    let content_cols =
-                        usize::from(content_rect.cols).saturating_sub(line_number_width);
-                    let mut display_col = 0usize;
-                    for (char_col, character) in line.chars().enumerate() {
-                        if display_col >= content_cols {
-                            break;
-                        }
-                        let style = style_at(row, char_col);
-                        append_cell_style(&mut output, &mut cell_style, style);
-                        let selected = pane
-                            .copy_mode
-                            .as_ref()
-                            .is_some_and(|mode| mode.cell_selected(logical_row, char_col));
-                        let cursor = !hide_position
-                            && cursor_row == usize::from(row)
-                            && cursor_col == display_col;
-                        if selected || cursor {
-                            output.extend_from_slice(b"\x1b[7m");
-                        }
-                        let mut encoded = [0u8; 4];
-                        output.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
-                        if selected || cursor {
-                            output.extend_from_slice(b"\x1b[27m");
-                            if style.inverse {
-                                output.extend_from_slice(b"\x1b[7m");
-                            }
-                        }
-                        display_col += if crate::cells::is_wide(character) {
-                            2
-                        } else {
-                            1
-                        };
-                    }
-                    while display_col < content_cols {
-                        let style = style_at(row, display_col);
-                        append_cell_style(&mut output, &mut cell_style, style);
-                        let selected = pane
-                            .copy_mode
-                            .as_ref()
-                            .is_some_and(|mode| mode.cell_selected(logical_row, display_col));
-                        let cursor = !hide_position
-                            && cursor_row == usize::from(row)
-                            && cursor_col == display_col;
-                        if selected || cursor {
-                            output.extend_from_slice(b"\x1b[7m");
-                        }
-                        output.push(b' ');
-                        if selected || cursor {
-                            output.extend_from_slice(b"\x1b[27m");
-                            if style.inverse {
-                                output.extend_from_slice(b"\x1b[7m");
-                            }
-                        }
-                        display_col += 1;
-                    }
-                    output.extend_from_slice(b"\x1b[0m\x1b[K");
-                    cell_style = CellStyle::default();
-                }
-                let position_format = window
-                    .options
-                    .get("copy-mode-position-format")
-                    .or_else(|| self.global_options.get("copy-mode-position-format"))
-                    .map(String::as_str)
-                    .unwrap_or("#[align=right][#{copy_position}/#{copy_position_limit}]");
-                let parser = source_parser
-                    .map_or(&mut pane.parser, |parser| parser);
-                if let Some(mode) = pane.copy_mode.as_mut() {
-                    render_copy_mode_position(
-                        &mut output,
-                        content_rect,
-                        mode,
-                        parser,
-                        position_format,
-                        &self.global_options,
-                    );
-                }
-            } else {
-                let screen = pane.parser.screen();
-                let mut cell_style = CellStyle::default();
-                for row in 0..content_rect.rows {
-                    output.extend_from_slice(
-                        format!("\x1b[{};{}H", content_rect.y + row + 1, content_rect.x + 1)
-                            .as_bytes(),
-                    );
-                    for col in 0..content_rect.cols {
-                        if let Some(cell) = screen.cell(row, col) {
-                            if cell.is_wide_continuation() {
-                                continue;
-                            }
-                            let style = CellStyle::from_cell(cell);
-                            append_cell_style(&mut output, &mut cell_style, style);
-                            let contents = cell.contents();
-                            if contents.is_empty() {
-                                output.push(b' ');
-                            } else {
-                                output.extend_from_slice(contents.as_bytes());
-                            }
-                        } else {
-                            output.push(b' ');
-                        }
-                    }
-                    output.extend_from_slice(b"\x1b[0m\x1b[K");
-                    cell_style = CellStyle::default();
-                }
-            }
-            render_pane_scrollbar(
-                &mut output,
-                pane,
-                &window.options,
-                &self.global_options,
-                history_limit,
-            );
-        }
-        let mut chrome_observation = status_output.clone();
-        for pane in &window.panes {
-            chrome_observation.extend_from_slice(&pane.id.to_le_bytes());
-            for value in [pane.rect.x, pane.rect.y, pane.rect.cols, pane.rect.rows] {
-                chrome_observation.extend_from_slice(&value.to_le_bytes());
-            }
-        }
-        chrome_observation.push(u8::from(window.zoomed));
-        let separators_start = output.len();
-        render_layout_separators(&mut output, window);
-        chrome_observation.extend_from_slice(&output[separators_start..]);
-        if let Some(message) = pane_prompt_message
-            && let Some(active) = window
-                .panes
-                .iter()
-                .find(|pane| pane.id == window.active_pane)
-        {
-            output.extend_from_slice(
-                format!(
-                    "\x1b[{};{}H\x1b[K{}",
-                    active.rect.y.saturating_add(active.rect.rows),
-                    active.rect.x + 1,
-                    message
-                )
-                .as_bytes(),
-            );
-        }
-        // The status bar is drawn with ordinary cursor-addressed output. Draw
-        // it before restoring the active pane cursor so the terminal's
-        // hardware cursor remains where the pane application owns it rather
-        // than stranded on the status row.
-        output.extend_from_slice(&status_output);
-        if let Some(prompt) = status_prompt_cursor.as_deref() {
-            render_status_prompt_cursor(&mut output, session.size, &self.global_options, prompt);
-        } else if let Some(prompt) = pane_prompt_cursor.as_deref()
-            && let Some(active) = window
-                .panes
-                .iter()
-                .find(|pane| pane.id == window.active_pane)
-        {
-            render_pane_prompt_cursor(
-                &mut output,
-                active.rect,
-                prompt,
-            );
-        } else if let Some(active) = window
-            .panes
-            .iter_mut()
-            .find(|pane| pane.id == window.active_pane)
-        {
-            let content_rect =
-                pane_content_rect(active, &window.options, &self.global_options, history_limit);
-            let mut source_parser = copy_source_parser(&mut active.copy_source, active.rect, history_limit);
-            if let Some(mode) = active.copy_mode.as_mut() {
-                let parser = source_parser
-                    .as_deref_mut()
-                    .map_or(&mut active.parser, |parser| parser);
-                let (row, col) = mode.cursor_viewport(parser);
-                let line_number_width = if mode.line_numbers {
-                    let parser = source_parser
-                        .map_or(&mut active.parser, |parser| parser);
-                    copy_mode_line_number_width_from_mode(mode, parser)
-                } else {
-                    0
-                };
-                if !mode.hide_position && !active.dead {
-                    output.extend_from_slice(
-                        format!(
-                            "\x1b[{};{}H\x1b[?25h",
-                            content_rect.y + u16::try_from(row).unwrap_or(u16::MAX) + 1,
-                            content_rect.x
-                                + u16::try_from(col.saturating_add(line_number_width))
-                                    .unwrap_or(u16::MAX)
-                                + 1
-                        )
-                        .as_bytes(),
-                    );
-                }
-            } else if !active.parser.screen().hide_cursor() && !active.dead {
-                let (row, col) = active.parser.screen().cursor_position();
-                output.extend_from_slice(
-                    format!(
-                        "\x1b[{};{}H\x1b[?25h",
-                        content_rect.y + row.min(content_rect.rows.saturating_sub(1)) + 1,
-                        content_rect.x + col.min(content_rect.cols.saturating_sub(1)) + 1
-                    )
-                    .as_bytes(),
-                );
-            }
-        }
-        let overlay_start = output.len();
-        if let Some(tree_mode) = tree_mode.as_ref() {
-            render_tree_mode_overlay(&mut output, tree_mode, session.size);
-        } else if let Some(buffer_mode) = buffer_mode.as_ref() {
-            render_buffer_mode_overlay(&mut output, buffer_mode, session.size);
-        } else if let Some(client_mode) = client_mode.as_ref() {
-            render_client_mode_overlay(&mut output, client_mode, session.size);
-        } else if let Some(panes_mode) = panes_mode.as_ref() {
-            render_panes_mode_overlay(&mut output, panes_mode, session.size);
-        }
-        chrome_observation.extend_from_slice(&output[overlay_start..]);
-        if let Some(client) = client_id.and_then(|client_id| self.clients.get_mut(&client_id)) {
-            client.chrome_observation = chrome_observation;
-        }
-        if let Some(end) = sync_end {
-            output.extend_from_slice(end);
-        }
-        if consumed_one_shot_state {
-            self.mark_render_dirty();
-        }
-        Some(output)
     }
 
     fn resolve_session_target(&self, target: Option<&str>) -> Result<usize, String> {
@@ -10614,11 +10240,33 @@ fn normalize_application_arrows(bytes: &mut Vec<u8>, application: bool) {
 /// Rebuild the isolated terminal view used by `copy-mode -s`. Ordinary copy
 /// mode reads the target pane's live parser; a source-pane mode must leave
 /// that parser untouched while still giving every action a scrollback view.
+struct CopySourceView<'a>(&'a mut Parser);
+
+impl std::ops::Deref for CopySourceView<'_> {
+    type Target = Parser;
+
+    fn deref(&self) -> &Parser {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for CopySourceView<'_> {
+    fn deref_mut(&mut self) -> &mut Parser {
+        self.0
+    }
+}
+
+impl Drop for CopySourceView<'_> {
+    fn drop(&mut self) {
+        self.0.screen_mut().set_scrollback(0);
+    }
+}
+
 fn copy_source_parser(
     source: &mut Option<CopySource>,
     rect: Rect,
     history_limit: usize,
-) -> Option<&mut Parser> {
+) -> Option<CopySourceView<'_>> {
     let source = source.as_mut()?;
     let (rows, cols) = (rect.rows.max(1), rect.cols.max(1));
     if source.parser.as_ref().is_some_and(|cached| {
@@ -10639,8 +10287,7 @@ fn copy_source_parser(
             })
         }
     };
-    cached.parser.screen_mut().set_scrollback(0);
-    Some(&mut cached.parser)
+    Some(CopySourceView(&mut cached.parser))
 }
 
 fn replayed_copy_source_parser(pane: &Pane, history_limit: usize) -> Option<Parser> {
@@ -10850,6 +10497,18 @@ fn marker_suffix_len(bytes: &[u8], marker: &[u8]) -> usize {
 }
 
 
+fn clipboard_effect(data: &[u8]) -> Option<Effect> {
+    let bytes = data.len().div_ceil(3).saturating_mul(4).saturating_add(7);
+    if bytes > crate::protocol::MAX_RENDER_BYTES {
+        return None;
+    }
+    let mut output = Vec::with_capacity(bytes);
+    output.extend_from_slice(b"\x1b]52;;");
+    output.extend_from_slice(base64_encode(data).as_bytes());
+    output.push(0x07);
+    Some(Effect::Clipboard(Arc::from(output)))
+}
+
 fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -10876,8 +10535,8 @@ fn base64_encode(bytes: &[u8]) -> String {
 fn render_copy_mode_position(
     output: &mut Vec<u8>,
     rect: Rect,
-    mode: &mut CopyModeState,
-    parser: &mut Parser,
+    mode: &CopyModeState,
+    parser: &Parser,
     format: &str,
     options: &HashMap<String, String>,
 ) {
@@ -10944,7 +10603,7 @@ fn render_copy_mode_position(
     output.extend_from_slice(b"\x1b[K");
 }
 
-fn copy_mode_line_number_width_from_mode(mode: &mut CopyModeState, parser: &mut Parser) -> usize {
+fn copy_mode_line_number_width_from_mode(mode: &CopyModeState, parser: &Parser) -> usize {
     let lines = mode
         .position_limit(parser)
         .saturating_add(usize::from(parser.screen().size().0.get()))
@@ -11413,123 +11072,6 @@ fn append_cell_style(output: &mut Vec<u8>, current: &mut CellStyle, style: CellS
 /// already synchronized terminal. Rows are rewritten atomically from column
 /// one, which avoids the visible clear-and-repaint flash while keeping stale
 /// tails erased with `EL`.
-fn render_screen_delta(
-    previous: &vt100::Screen,
-    current: &vt100::Screen,
-) -> Result<Option<Vec<u8>>, ()> {
-    if previous.size() != current.size()
-        || previous.alternate_screen() != current.alternate_screen()
-        || previous.application_cursor() != current.application_cursor()
-        || previous.application_keypad() != current.application_keypad()
-        || previous.bracketed_paste() != current.bracketed_paste()
-        || previous.mouse_protocol_mode() != current.mouse_protocol_mode()
-        || previous.mouse_protocol_encoding() != current.mouse_protocol_encoding()
-    {
-        return Err(());
-    }
-    let (rows, cols) = current.size();
-    let changed_rows = (0..rows.get())
-        .filter(|row| (0..cols.get()).any(|col| previous.cell(*row, col) != current.cell(*row, col)))
-        .collect::<Vec<_>>();
-    let changed = !changed_rows.is_empty();
-    let cursor_changed = previous.cursor_position() != current.cursor_position()
-        || previous.hide_cursor() != current.hide_cursor();
-    let mut output = Vec::new();
-    // Match tmux's redraw discipline: suppress a visible cursor before any
-    // changed rows are written, then restore the final cursor state once.
-    // When the cursor was already hidden, avoid emitting an idempotent hide.
-    if changed && !previous.hide_cursor() {
-        output.extend_from_slice(b"\x1b[?25l");
-    }
-    for row in changed_rows {
-        output.extend_from_slice(format!("\x1b[{};1H", row.saturating_add(1)).as_bytes());
-        let mut cell_style = CellStyle::default();
-        for col in 0..cols.get() {
-            let Some(cell) = current.cell(row, col) else {
-                output.push(b' ');
-                continue;
-            };
-            if cell.is_wide_continuation() {
-                continue;
-            }
-            append_cell_style(&mut output, &mut cell_style, CellStyle::from_cell(cell));
-            if cell.contents().is_empty() {
-                output.push(b' ');
-            } else {
-                output.extend_from_slice(cell.contents().as_bytes());
-            }
-        }
-        output.extend_from_slice(b"\x1b[0m\x1b[K");
-    }
-    if changed && !current.hide_cursor() {
-        let (row, col) = current.cursor_position();
-        output.extend_from_slice(
-            format!(
-                "\x1b[{};{}H\x1b[?25h",
-                row.saturating_add(1),
-                col.saturating_add(1)
-            )
-            .as_bytes(),
-        );
-    } else if !changed && cursor_changed {
-        if current.hide_cursor() {
-            if !previous.hide_cursor() {
-                output.extend_from_slice(b"\x1b[?25l");
-            }
-        } else {
-            let (row, col) = current.cursor_position();
-            output.extend_from_slice(
-                format!("\x1b[{};{}H", row.saturating_add(1), col.saturating_add(1))
-                    .as_bytes(),
-            );
-            if previous.hide_cursor() {
-                output.extend_from_slice(b"\x1b[?25h");
-            }
-        }
-    }
-    Ok((!output.is_empty()).then_some(output))
-}
-
-/// Restore a status prompt's editing cursor after its row has been painted.
-/// The status prompt owns the client cursor while command or copy-mode input
-/// is active; otherwise the active pane owns it.
-fn render_status_prompt_cursor(
-    output: &mut Vec<u8>,
-    size: Size,
-    options: &HashMap<String, String>,
-    prompt: &str,
-) {
-    let row = if options
-        .get("status-position")
-        .is_some_and(|value| value == "top")
-    {
-        1
-    } else {
-        size.rows().max(1)
-    };
-    let col = format_display_width(prompt)
-        .min(usize::from(size.cols().max(1)).saturating_sub(1));
-    output.extend_from_slice(format!("\x1b[{row};{}H\x1b[?25h", col + 1).as_bytes());
-}
-
-fn render_pane_prompt_cursor(
-    output: &mut Vec<u8>,
-    rect: Rect,
-    prompt: &str,
-) {
-    let row = rect.y.saturating_add(rect.rows);
-    let col = format_display_width(prompt)
-        .min(usize::from(rect.cols.max(1)).saturating_sub(1));
-    output.extend_from_slice(
-        format!(
-            "\x1b[{};{}H\x1b[?25h",
-            row,
-            rect.x + u16::try_from(col).unwrap_or(u16::MAX) + 1
-        )
-        .as_bytes(),
-    );
-}
-
 fn render_status_line(
     output: &mut Vec<u8>,
     session: &Session,
@@ -12701,6 +12243,7 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, mut reader:
                         let mut pipe_payload = None;
                         if let Ok(mut state) = shared.lock() {
                             let mut updated = false;
+                            let mut focus_changed = false;
                             let mut audible_bell = false;
                             let mut redraws_chrome = false;
                             let pipe = state
@@ -12715,8 +12258,10 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, mut reader:
                                 .flat_map(|window| &mut window.panes)
                                 .filter(|pane| pane.pty.pid() == pid)
                             {
+                                let focus_requested = pane.output_state.focus_events();
                                 pane.output_state
                                     .process(&mut pane.parser, &buffer[..length]);
+                                focus_changed |= focus_requested != pane.output_state.focus_events();
                                 retain_raw_output(pane, &buffer[..length], history_limit);
                                 // OSC 2/7 metadata is emitted near the live
                                 // cursor. Scanning the complete retained
@@ -12789,11 +12334,15 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, mut reader:
                                         }
                                     }
                                 }
+                                let revision = state.render_revision;
                                 for client in state.clients.values_mut() {
                                     if alerting.contains(&client.session_id) {
-                                        client.bell_pending = true;
+                                        client.enqueue_effect(Effect::Bell, revision);
                                     }
                                 }
+                            }
+                            if focus_changed {
+                                state.sync_client_focuses();
                             }
                             if updated {
                                 if audible_bell || redraws_chrome {
@@ -14809,7 +14358,7 @@ fn format_pane(options: FormatPaneOptions<'_>) -> String {
                 .map_or(pane.raw_output.as_slice(), |source| {
                     source.raw_output.as_slice()
                 });
-            let (viewport_row, viewport_col) = mode.cursor_viewport(&mut parser);
+            let (viewport_row, viewport_col) = mode.cursor_viewport(&parser);
             (
                 mode.cursor_word(&mut parser),
                 mode.cursor_line(&mut parser),
@@ -15700,9 +15249,10 @@ fn copy_input_actions(
             let word = state
                 .find_pane_mut(pane_id)
                 .map_or_else(String::new, |pane| {
-                    let source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
+                    let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
                     let parser = source_parser
-                        .map_or(&mut pane.parser, |parser| parser);
+                        .as_deref_mut()
+                    .unwrap_or(&mut pane.parser);
                     pane.copy_mode
                         .as_ref()
                         .map_or_else(String::new, |mode| mode.cursor_word(parser))

@@ -1141,7 +1141,7 @@ impl CopyModeState {
             .then_some(row.saturating_sub(slider_top))
     }
 
-    pub(crate) fn position_limit(&mut self, parser: &mut Parser) -> usize {
+    pub(crate) fn position_limit(&self, parser: &Parser) -> usize {
         self.history_len(parser)
     }
 
@@ -1232,7 +1232,7 @@ impl CopyModeState {
     /// by the parser while copy mode is active. The copy cursor is stored in
     /// logical history coordinates; attached rendering needs screen-relative
     /// coordinates after `sync_parser` has selected the scrollback offset.
-    pub(crate) fn cursor_viewport(&self, parser: &mut Parser) -> (usize, usize) {
+    pub(crate) fn cursor_viewport(&self, parser: &Parser) -> (usize, usize) {
         let viewport_start = self.viewport_start(parser);
         let viewport_rows = usize::from(parser.screen().size().0.get()).max(1);
         let row = self
@@ -1243,7 +1243,7 @@ impl CopyModeState {
         (row, self.cursor_x)
     }
 
-    pub(crate) fn viewport_start(&self, parser: &mut Parser) -> usize {
+    pub(crate) fn viewport_start(&self, parser: &Parser) -> usize {
         let total_rows = self.total_rows(parser);
         let viewport_rows = usize::from(parser.screen().size().0.get()).max(1);
         total_rows
@@ -1593,7 +1593,7 @@ impl CopyModeState {
         self.row_text(parser, self.cursor.row).unwrap_or_default()
     }
 
-    fn total_rows(&self, parser: &mut Parser) -> usize {
+    fn total_rows(&self, parser: &Parser) -> usize {
         self.history_len(parser)
             .saturating_add(usize::from(parser.screen().size().0.get()))
             .max(1)
@@ -2227,7 +2227,7 @@ impl CopyModeState {
         (history, live)
     }
 
-    fn history_len(&self, parser: &mut Parser) -> usize {
+    fn history_len(&self, parser: &Parser) -> usize {
         parser_history_len(parser).saturating_sub(self.history_floor)
     }
 
@@ -2369,12 +2369,8 @@ impl CopyModeState {
 /// Returns the stable logical history as scrollback rows followed by the live
 /// screen rows. `vt100` keeps this data in two grids, so both views are read
 /// explicitly and the parser is restored to its prior scroll position.
-fn parser_history_len(parser: &mut Parser) -> usize {
-    let saved = parser.screen().scrollback();
-    parser.screen_mut().set_scrollback(usize::MAX);
-    let stored = parser.screen().scrollback();
-    parser.screen_mut().set_scrollback(saved);
-    stored
+fn parser_history_len(parser: &Parser) -> usize {
+    parser.screen().scrollback_len()
 }
 
 pub(crate) fn history_rows(parser: &mut Parser) -> (Vec<String>, Vec<String>) {
