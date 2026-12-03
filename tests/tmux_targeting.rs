@@ -89,7 +89,7 @@ fn pair_with_two_sessions(label: &str) -> (Scratch, Mux, Mux) {
     for mux in [&tm, &reference] {
         for session in ["b", "a"] {
             let mut create = vec!["new-session", "-d", "-s", session, "-x", "60", "-y", "10", "--"];
-            create.extend(parity::SILENT_SHELL);
+            create.extend(parity::silent_shell(session));
             mux.ok(&create);
         }
         mux.ok(&["new-window", "-d", "-t", "b:", "-n", "second", "--", "sleep", "300"]);
@@ -107,7 +107,7 @@ fn assert_same_topology(tm: &Mux, reference: &Mux, step: &str) {
 
 fn in_pane_outputs(tm: &Mux, reference: &Mux, pane: &str, words: &[&str]) -> (String, String) {
     for mux in [tm, reference] {
-        mux.type_in_pane(pane, words, false);
+        mux.type_in_pane(pane, "b", words, false);
     }
     let timeout = Duration::from_secs(6);
     (
@@ -143,7 +143,7 @@ fn commands_from_a_killed_pane_fall_back_like_the_reference() {
     let (_scratch, tm, reference) = pair_with_two_sessions("targeting-killed-pane");
     let words = ["display-message", "-p", POSITION];
     for mux in [&tm, &reference] {
-        mux.type_in_pane("%0", &words, true);
+        mux.type_in_pane("%0", "b", &words, true);
         mux.ok(&["kill-pane", "-t", "%0"]);
         mux.release_in_pane();
     }
