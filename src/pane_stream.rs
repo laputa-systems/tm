@@ -4,6 +4,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::model::Size;
 use crate::terminal::{CheckpointCut, PaneTerminal, TerminalCheckpointV1, TerminalControl};
 
 const CHUNK: usize = 16 * 1024;
@@ -92,6 +93,7 @@ impl Default for Admission {
 pub(crate) enum Event {
     Output(Box<[u8]>),
     Control(TerminalControl),
+    Resize(Size, Option<usize>),
     HistoryPolicy(usize),
     End { drained: bool },
 }
@@ -125,6 +127,7 @@ impl Delivery {
 
 pub(crate) struct Snapshot {
     checkpoint: TerminalCheckpointV1,
+    history_limit: usize,
     observer: Arc<Mutex<Observer>>,
     _backing: Reservation,
     _slot: Reservation,
@@ -133,6 +136,10 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn history_limit(&self) -> usize {
+        self.history_limit
+    }
+
     pub(crate) fn cut(&self) -> CheckpointCut {
         self.checkpoint.cut()
     }
@@ -330,6 +337,7 @@ pub(crate) struct Sequencer {
     cut: CheckpointCut,
     ended: bool,
     journal: Weak<Mutex<Journal>>,
+    requested_history: usize,
 }
 
 impl Sequencer {
@@ -338,7 +346,7 @@ impl Sequencer {
     }
 
     pub(crate) fn new(incarnation: u64) -> Self {
-        Self { cut: CheckpointCut { incarnation, ..CheckpointCut::default() }, ended: false, journal: Weak::new() }
+        Self { cut: CheckpointCut { incarnation, ..CheckpointCut::default() }, ended: false, journal: Weak::new(), requested_history: 0 }
     }
 
     pub(crate) fn output(&mut self, bytes: &[u8]) {
@@ -351,11 +359,16 @@ impl Sequencer {
     }
 
     pub(crate) fn control(&mut self, control: TerminalControl) {
-        self.append(0, matches!(control, TerminalControl::Resize(_)), || Event::Control(control));
+        let requested = self.requested_history;
+        self.append(0, matches!(control, TerminalControl::Resize(_)), || match control {
+            TerminalControl::Resize(size) => Event::Resize(size, PaneTerminal::replica_history_limit(size, requested)),
+            _ => Event::Control(control),
+        });
     }
 
-    pub(crate) fn history_policy(&mut self, limit: usize) {
-        self.append(0, false, || Event::HistoryPolicy(limit));
+    pub(crate) fn history_policy(&mut self, limit: usize, size: Size) {
+        self.requested_history = limit;
+        self.append(0, false, || Event::HistoryPolicy(PaneTerminal::replica_history_limit(size, limit).unwrap_or(0)));
     }
 
     pub(crate) fn end(&mut self, drained: bool) {
@@ -405,10 +418,11 @@ impl Sequencer {
         }
     }
 
-    pub(crate) fn fresh(&mut self, terminal: &PaneTerminal, admission: &Admission) -> Result<(Subscription, Snapshot), Refusal> {
+    pub(crate) fn fresh(&mut self, terminal: &PaneTerminal, admission: &Admission, requested_history: usize) -> Result<(Subscription, Snapshot), Refusal> {
         if self.ended {
             return Err(Refusal::Ended);
         }
+        let history_limit = PaneTerminal::replica_history_limit(terminal.replica_size(), requested_history).ok_or(Refusal::Budget)?;
         let slot = Reservation::take(&admission.constructing, 1, 1).map_err(|_| Refusal::Busy)?;
         let subscription = self.subscribe(admission, self.cut, false)?;
         let available = admission.limit.saturating_sub(admission.used.load(Ordering::Acquire));
@@ -417,7 +431,8 @@ impl Sequencer {
         let observer = subscription.observer.lock().unwrap();
         let wire = Reservation::take(&observer.live, CHUNK, admission.live)?;
         let snapshot = Snapshot {
-            checkpoint: TerminalCheckpointV1::at_cut(terminal, self.cut),
+            checkpoint: TerminalCheckpointV1::observation_at_cut(terminal, self.cut, history_limit),
+            history_limit,
             observer: Arc::clone(&subscription.observer),
             _backing: backing,
             _slot: slot,
@@ -425,6 +440,7 @@ impl Sequencer {
             _wire: wire,
         };
         drop(observer);
+        self.requested_history = requested_history;
         Ok((subscription, snapshot))
     }
 
@@ -493,7 +509,6 @@ impl Sequencer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Size;
 
     #[test]
     fn snapshot_and_suffix_preserve_continuation_while_delivery_is_blocked() {
@@ -505,8 +520,8 @@ mod tests {
         }
         stream.output(b"\x1b[31");
         terminal.feed(b"\x1b[31");
-        let (mut subscription, snapshot) = stream.fresh(&terminal, &admission).unwrap();
-        assert!(matches!(stream.fresh(&terminal, &admission), Err(Refusal::Busy)));
+        let (mut subscription, snapshot) = stream.fresh(&terminal, &admission, 10_000).unwrap();
+        assert!(matches!(stream.fresh(&terminal, &admission, 10_000), Err(Refusal::Busy)));
         let entered = std::sync::Barrier::new(2);
         let proceed = std::sync::Barrier::new(2);
         let encoded = std::thread::scope(|scope| {
@@ -537,7 +552,7 @@ mod tests {
                 terminal.apply_control(control);
                 stream.control(control);
             }
-            stream.history_policy(0);
+            stream.history_policy(0, terminal.replica_size());
             stream.output(b"last");
             terminal.feed(b"last");
             stream.end(true);
@@ -554,13 +569,22 @@ mod tests {
             match delivery.event() {
                 Event::Output(bytes) => replica.feed(bytes),
                 Event::Control(control) => replica.apply_control(*control),
-                Event::HistoryPolicy(limit) => assert_eq!(*limit, 0),
+                Event::Resize(size, Some(limit)) => {
+                    replica.apply_control(TerminalControl::Resize(*size));
+                    replica.limit_replica_history(*limit);
+                }
+                Event::Resize(_, None) => panic!("unexpected oversized resize"),
+                Event::HistoryPolicy(limit) => {
+                    assert_eq!(*limit, 0);
+                    replica.limit_replica_history(*limit);
+                }
                 Event::End { drained } => assert!(*drained),
             }
         }
         assert_eq!(count, 7);
         assert_eq!(stream.cut.geometry_epoch, 1);
         assert_eq!(stream.cut.byte_offset, 10);
+        terminal.limit_replica_history(0);
         assert_eq!(
             TerminalCheckpointV1::after_effects(&terminal).encode(),
             TerminalCheckpointV1::after_effects(&replica).encode(),
@@ -575,7 +599,7 @@ mod tests {
         let mut stream = Sequencer::new(1);
         let terminal = PaneTerminal::new(Size::new(8, 2), 0);
         let cut = stream.cut;
-        let (mut fast, snapshot) = stream.fresh(&terminal, &admission).unwrap();
+        let (mut fast, snapshot) = stream.fresh(&terminal, &admission, 0).unwrap();
         let mut slow = stream.resume(&admission, cut).unwrap();
         stream.output(&[0; 128]);
         let pinned = fast.next().unwrap().unwrap();
@@ -598,7 +622,7 @@ mod tests {
         let admission = Admission { limit: 25_000, live: CHUNK, ..Admission::default() };
         let mut stream = Sequencer::new(1);
         let mut terminal = PaneTerminal::new(Size::new(120, 40), 10_000);
-        assert!(matches!(stream.fresh(&terminal, &admission), Err(Refusal::SnapshotTooLarge)));
+        assert!(matches!(stream.fresh(&terminal, &admission, 10_000), Err(Refusal::SnapshotTooLarge)));
         assert_eq!(admission.used.load(Ordering::Acquire), 0);
         assert_eq!(admission.constructing.load(Ordering::Acquire), 0);
         stream.output(b"still live");
@@ -612,7 +636,7 @@ mod tests {
         let admission = Admission::default();
         let mut stream = Sequencer::new(1);
         let terminal = PaneTerminal::new(Size::new(8, 2), 0);
-        let (subscriber, snapshot) = stream.fresh(&terminal, &admission).unwrap();
+        let (subscriber, snapshot) = stream.fresh(&terminal, &admission, 0).unwrap();
         let mut subscriber = Some(subscriber);
         assert_eq!(
             snapshot.encode(move |chunk| {

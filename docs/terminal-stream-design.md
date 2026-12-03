@@ -422,10 +422,10 @@ provides independent local viewport and selection methods to the integration
 tests. Its reconnect operation needs the original replica; a refusal or EOF
 does not silently switch that replica to a new pane or incarnation.
 
-Protocol version `0x544d000e` carries a typed termination frame with the last
+Protocol version `0x544d000f` carries a typed termination frame with the last
 delivered cut: `Budget`, `Lagged`, `PaneGone` (with the drained flag), or
 `ServerShutdown`. Pane exit advances the sequence once without advancing
-the byte or geometry fence. An observer that cannot fit the next event
+the byte or geometry fence. An observer that cannot fit the new visible grid
 sends `Budget` with its last applied cut and closes without changing its
 replica. A peer that does not read within the bounded write deadline can
 see EOF instead of a termination frame. An unavailable resume cut still
@@ -450,14 +450,17 @@ zero observers there is no stream journal, replica, worker or polling loop.
 | Reference consumer allocation | 64 MiB total. Bootstrap decoding has a separate charge-before-allocation check within that ceiling. Live replay admits a worst-case capacity, not a prediction from output bytes. |
 
 Replica capacity charges two full copies of the primary and alternate
-grids plus primary history. Each row is charged at the maximum column width
-it can retain, for 32-byte cells, row backing and bounded metadata. The
-consumer checks this capacity at bootstrap and before resizing or accepting
-a history-policy record. It keeps a geometry high-water mark so a shrink
-does not undercount history at the old width or retained row containers.
-Changing the global history policy does not change an existing pane's
-engine capacity; use the larger value when checking the limit. A refused
-transition leaves the previous replica and cursor unchanged.
+grids plus primary history. Each row is charged at the grid width for
+32-byte cells, row backing and bounded metadata. The effective history limit
+is the smaller of the configured limit and the number of history rows that
+fit after the visible grids, overlap and scratch. `SnapshotBegin` announces
+it and the snapshot contains only the newest rows that fit. History-policy
+and resize records carry the recalculated effective limit, including on
+resume. Narrowing a replica also clips retained rows to the new width.
+Increasing the effective limit makes room for future output; it does not
+recover discarded rows. These changes do not trim the producing pane.
+A visible grid that cannot fit even with zero history gets `Budget`; a
+refused resize leaves the previous replica and cursor unchanged.
 
 Cells already store UTF-8 inline (22 bytes); further combining marks are
 dropped once the cell has no room for another scalar, so marks cannot
@@ -473,8 +476,8 @@ parser/sidecar scratch, including the one-MiB pending input bound and
 8-KiB OSC continuation limit.
 
 An oversized canonical pane may be valid for the TUI but unavailable to stream
-v1. Reject it accurately; do not shrink its history or screen to meet the new
-limit. The 1 MiB queue bound does not include the immutable checkpoint backing:
+v1. The observer never reduces the visible dimensions to meet the limit.
+The 1 MiB queue bound does not include the immutable checkpoint backing:
 that has its separate reservation within the 128 MiB daemon budget. All live
 backlog and actual queued/in-flight encoding buffers do count toward 1 MiB.
 Charge shared journal allocations once globally and each consumer for the live

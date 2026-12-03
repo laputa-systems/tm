@@ -122,9 +122,15 @@ impl Screen {
         (REPLICA_LINKS + 1) * (REPLICA_LINK_BYTES + core::mem::size_of::<String>() + 3 * core::mem::size_of::<usize>())
     }
 
-    /// Includes history rows retained at an earlier, wider geometry.
-    pub fn retained_width(&self) -> u16 {
-        self.grid.retained_width()
+    /// Retains at most this many primary history rows, each at most as wide as the grid.
+    pub fn limit_primary_scrollback(&mut self, rows: usize) {
+        self.grid.limit_scrollback(rows);
+    }
+
+    /// Checks whether retained primary history fits the current grid width.
+    #[must_use]
+    pub fn primary_history_fits_width(&self) -> bool {
+        self.grid.history_fits_width()
     }
 
     pub(crate) fn bound_replica_metadata(&mut self) {

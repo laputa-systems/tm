@@ -24,7 +24,7 @@ pub(crate) struct Observe {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Message {
     Error(Refusal),
-    SnapshotBegin(Cursor),
+    SnapshotBegin(Cursor, usize),
     SnapshotChunk(u32, Vec<u8>),
     SnapshotEnd(Cursor, u32),
     Resumed(Cursor),
@@ -60,9 +60,10 @@ pub(crate) fn write(stream: &mut impl Write, message: Message) -> io::Result<()>
                 Refusal::Lagged | Refusal::Budget => return Err(invalid_data("live termination requires a fence")),
             }]);
         }
-        Message::SnapshotBegin(cursor) => {
+        Message::SnapshotBegin(cursor, history_limit) => {
             payload.push(2);
             put_cursor(&mut payload, cursor);
+            payload.extend_from_slice(&(history_limit as u64).to_le_bytes());
         }
         Message::SnapshotChunk(index, bytes) => {
             payload.push(3);
@@ -87,10 +88,12 @@ pub(crate) fn write(stream: &mut impl Write, message: Message) -> io::Result<()>
                     payload.push(1);
                     put_payload(&mut payload, &bytes)?;
                 }
-                Event::Control(TerminalControl::Resize(size)) => {
+                Event::Resize(size, history_limit) => {
                     payload.push(2);
                     put_size(&mut payload, size);
+                    payload.extend_from_slice(&history_limit.map_or(u64::MAX, |limit| limit as u64).to_le_bytes());
                 }
+                Event::Control(TerminalControl::Resize(_)) => return Err(invalid_data("resize requires a history limit")),
                 Event::Control(TerminalControl::Reset) => payload.push(3),
                 Event::Control(TerminalControl::ClearHistory) => payload.push(4),
                 Event::HistoryPolicy(limit) => {
@@ -132,6 +135,10 @@ fn rest(decoder: &mut Decoder<'_>) -> io::Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
+fn history_limit(limit: u64) -> io::Result<usize> {
+    usize::try_from(limit).map_err(|_| invalid_data("invalid history limit"))
+}
+
 pub(crate) fn read(stream: &mut impl Read) -> io::Result<Message> {
     let frame = read_frame_limited(stream, FRAME)?;
     let mut input = Decoder::new(&frame);
@@ -145,7 +152,7 @@ pub(crate) fn read(stream: &mut impl Read) -> io::Result<Message> {
             6 => Refusal::UnsupportedBackend,
             _ => return Err(invalid_data("unknown observation refusal")),
         }),
-        2 => Message::SnapshotBegin(input.cursor()?),
+        2 => Message::SnapshotBegin(input.cursor()?, history_limit(input.u64()?)?),
         3 => Message::SnapshotChunk(input.u32()?, rest(&mut input)?),
         4 => Message::SnapshotEnd(input.cursor()?, input.u32()?),
         5 => Message::Resumed(input.cursor()?),
@@ -161,11 +168,12 @@ pub(crate) fn read(stream: &mut impl Read) -> io::Result<Message> {
                     if size.cols() != cols || size.rows() != rows || cols == 0 || rows == 0 {
                         return Err(invalid_data("invalid observation geometry"));
                     }
-                    Event::Control(TerminalControl::Resize(size))
+                    let limit = input.u64()?;
+                    Event::Resize(size, (limit != u64::MAX).then(|| history_limit(limit)).transpose()?)
                 }
                 3 => Event::Control(TerminalControl::Reset),
                 4 => Event::Control(TerminalControl::ClearHistory),
-                5 => Event::HistoryPolicy(usize::try_from(input.u64()?).map_err(|_| invalid_data("invalid history limit"))?),
+                5 => Event::HistoryPolicy(history_limit(input.u64()?)?),
                 _ => return Err(invalid_data("unknown observation event")),
             };
             let len = match &event {
@@ -194,6 +202,18 @@ pub(crate) fn read(stream: &mut impl Read) -> io::Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_header_announces_effective_history() {
+        let cursor = Cursor { daemon: [0, 0], backend: BACKEND, cut: CheckpointCut::default() };
+        let mut wire = Vec::new();
+        write(&mut wire, Message::SnapshotBegin(cursor, 2_500)).unwrap();
+        assert_eq!(&wire[..5], &[61, 0, 0, 0, 2]);
+        assert_eq!(&wire[57..], &2_500_u64.to_le_bytes());
+        assert_eq!(read(&mut wire.as_slice()).unwrap(), Message::SnapshotBegin(cursor, 2_500));
+        wire[0] = 53;
+        assert!(read(&mut &wire[..57]).is_err());
+    }
 
     #[test]
     fn observation_chunk_golden_and_malformed_frames() {

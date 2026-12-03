@@ -9,7 +9,7 @@ use observation::{Cursor, Observe};
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_RENDER_BYTES: usize = MAX_FRAME - 5;
 const MAX_COMMAND_ARGUMENTS: usize = 1024;
-pub(crate) const PROTOCOL_VERSION: u32 = 0x544d_000e;
+pub(crate) const PROTOCOL_VERSION: u32 = 0x544d_000f;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Request {
@@ -2483,7 +2483,7 @@ mod tests {
         assert_eq!(read_version(&mut std::io::Cursor::new(bytes)).expect("read"), PROTOCOL_VERSION);
     }
 
-    const GOLDEN_VERSION: u32 = 0x544d_000e;
+    const GOLDEN_VERSION: u32 = 0x544d_000f;
 
     const GOLDEN_REQUESTS: [&str; REQUEST_VARIANTS] = [
         "3800000001010200000074320001010200000074360102000000743800020000000300000074313003000000c3a90901030000007431325000180000",
