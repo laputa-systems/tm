@@ -1,5 +1,5 @@
 Prefix: TMUX
-Next: 81
+Next: 82
 
 TMUX-1, TMUX-2, TMUX-3, TMUX-5, TMUX-6, TMUX-7, TMUX-8, TMUX-9, TMUX-10, TMUX-16, TMUX-29, TMUX-38, TMUX-39, TMUX-40, TMUX-50, TMUX-51, TMUX-52, TMUX-53, TMUX-54, TMUX-57, TMUX-55, TMUX-56, TMUX-58, and TMUX-59 are closed
 with tests and commits recorded in git history. TMUX-41, TMUX-42, and TMUX-43 are accepted as intentional differences
@@ -365,6 +365,29 @@ suites do not cover.
 - **Recommendation:** On suitable quiet hosts measure the test and lint costs, run the affected pane fixtures on Linux ARM, and establish the full integration gate.
 - **Fix with:** none
 - **Effort:** M
+
+### TMUX-81 · P3 · Preserve pipe-pane output within a bounded backlog
+
+- **Area:** Pipe lifecycle and concurrency
+- **Where:** `src/server.rs` `PanePipe`, `PipeHelper`, `pipe_pane`, and `spawn_reader`
+- **Problem:** A stalled helper causes tm to close the saturated pipe while tmux 3.8 keeps buffering. The staged 3 MB producer reached its tail on both; tmux delivered the full backlog when released, while the bounded close policy discarded it.
+- **Recommendation:** Preserve ordered, lossless delivery within explicit per-pipe and daemon-wide byte limits, without blocking ingest. Close only the affected pipe on overflow. Release the charge and wake the writer on close without signalling the helper. Reap helpers without holding up the daemon. Verify every lifecycle row below against the pinned reference, including a dead pane respawned while output is pending and a killed pane in a grouped session; never signal a process group after reaping its owner.
+- **Fix with:** lifecycle-concurrency and reference-parity
+- **Effort:** L
+
+| Event | tmux 3.8 server endpoint | Queued output | Helper |
+| --- | --- | --- | --- |
+| `pipe-pane` close | Closes immediately | Discards unwritten bytes | Left running |
+| `pipe-pane` replace | Closes old endpoint and opens a new socketpair | Discards old unwritten bytes; subsequent output goes to the new pipe | Old helper left running; starts a new helper |
+| `kill-pane` | Closes with pane destruction | Discards unwritten bytes | Left running |
+| `respawn-pane` | Keeps an open endpoint; does not reopen a closed pipe | Retains pending bytes and appends new pane output | Keeps the same helper |
+| Natural pane exit | Closes after draining, before removing the pane or leaving it dead | Drains in order | Left running, with EOF after the data |
+
+The helper reads stdin from a Unix socketpair. Bytes already accepted by the
+socket remain readable before EOF. tmux reaps the helper after it exits, even
+if it outlives the pipe. Reference: `cmd-pipe-pane.c` (close, replace, and
+write callback), `window.c` (destroy readiness and teardown), `server-fn.c`
+(pane kill and exit), `spawn.c` (respawn), and `server.c` (child reaping).
 
 ### TMUX-14 · P4 · Last pane is a single slot, not tmux's history
 
