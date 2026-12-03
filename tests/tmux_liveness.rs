@@ -116,13 +116,23 @@ fn nonreading_pipe_pane_does_not_block_commands() {
 #[test]
 fn nonreading_pipe_pane_does_not_stop_its_producer() {
     let scratch = Scratch::new("pipe-producer");
-    let tm = Mux::tm(&scratch, "tm");
-    create_session(&tm, "S", "printf 'READY\\n'; read line; yes X | head -c 3000000; printf '\\nTAIL\\n'; sleep 30");
-    tm.capture_until("S", "READY", Duration::from_secs(3));
-    tm.ok(&["pipe-pane", "-t", "S", "--", "exec sleep 30"]);
-    tm.ok(&["send-keys", "-t", "S", "go", "Enter"]);
-    tm.capture_until("S", "TAIL", Duration::from_secs(5));
-    assert_eq!(tm.body(&["display-message", "-p", "-t", "S", "#{pane_pipe}"]), "0");
+    for (mux, name) in [(Mux::reference(&scratch, "ref"), "ref"), (Mux::tm(&scratch, "tm"), "tm")] {
+        let gate = scratch.root().join(format!("{name}-read"));
+        let output = scratch.root().join(format!("{name}-output"));
+        create_session(&mux, "S", "stty -echo; printf 'READY\\n'; read line; head -c 3000000 /dev/zero | tr '\\000' X; printf '\\nTAIL\\n'; sleep 30");
+        mux.capture_until("S", "READY", Duration::from_secs(3));
+        let helper = format!(
+            "i=0; while [ ! -f '{}' ]; do [ \"$i\" -lt 150 ] || exit 1; i=$((i+1)); sleep 0.1; done; exec cat > '{}'",
+            gate.display(), output.display()
+        );
+        mux.ok(&["pipe-pane", "-t", "S", "--", &helper]);
+        mux.ok(&["send-keys", "-t", "S", "go", "Enter"]);
+        mux.capture_until("S", "TAIL", Duration::from_secs(5));
+        assert_eq!(mux.body(&["display-message", "-p", "-t", "S", "#{pane_pipe}"]), "1");
+        std::fs::write(&gate, []).expect("release buffered pipe");
+        let expected = "X".repeat(3_000_000) + "\r\nTAIL\r\n";
+        assert!(wait_for_file_contents(&output, &expected, Duration::from_secs(5)));
+    }
 }
 
 #[test]

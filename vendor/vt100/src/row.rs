@@ -9,7 +9,7 @@ struct Links {
 
 #[derive(Clone, Debug)]
 pub struct Row {
-    cells: Arc<Vec<crate::Cell>>,
+    cells: Arc<[crate::Cell]>,
     wrapped: bool,
     links: Option<Box<Links>>,
 }
@@ -20,8 +20,8 @@ impl Row {
         use core::mem::size_of;
         const ARC_HEADER: usize = 2 * size_of::<usize>();
         budget.charge_shared(
-            Arc::as_ptr(&self.cells),
-            ARC_HEADER + size_of::<Vec<crate::Cell>>() + self.cells.capacity() * size_of::<crate::Cell>(),
+            Arc::as_ptr(&self.cells).cast::<()>(),
+            ARC_HEADER + core::mem::size_of_val(&*self.cells),
         )?;
         if let Some(links) = &self.links {
             budget.charge(size_of::<Links>())?;
@@ -111,18 +111,18 @@ impl Row {
             links.tabs.push((start, end));
         }
         let links = (!links.cells.is_empty() || !links.tabs.is_empty()).then(|| Box::new(links));
-        Some(Self { cells: Arc::new(cells), wrapped, links })
+        Some(Self { cells: cells.into(), wrapped, links })
     }
 
     pub fn new(cols: u16) -> Self {
         Self {
-            cells: Arc::new(vec![crate::Cell::new(); usize::from(cols)]),
+            cells: core::iter::repeat_n(crate::Cell::new(), usize::from(cols)).collect(),
             wrapped: false,
             links: None,
         }
     }
 
-    fn cells_mut(&mut self) -> &mut Vec<crate::Cell> {
+    fn cells_mut(&mut self) -> &mut [crate::Cell] {
         Arc::make_mut(&mut self.cells)
     }
 
@@ -326,7 +326,9 @@ impl Row {
     }
 
     pub fn truncate(&mut self, len: u16) {
-        self.cells_mut().truncate(usize::from(len));
+        if usize::from(len) < self.cells.len() {
+            self.cells = Arc::from(&self.cells[..usize::from(len)]);
+        }
         self.set_truncated();
     }
 
@@ -349,7 +351,8 @@ impl Row {
 
     fn grow_unchecked(&mut self, len: u16, cell: crate::Cell) {
         debug_assert!(self.cells.len() < usize::from(len));
-        self.cells_mut().resize(len.into(), cell);
+        let additional = usize::from(len) - self.cells.len();
+        self.cells = self.cells.iter().cloned().chain(core::iter::repeat_n(cell, additional)).collect();
         self.wrapped = false;
     }
 
@@ -382,10 +385,8 @@ impl Row {
             .count();
         let tab_end = self.links.as_ref().and_then(|meta| meta.tabs.last()).map_or(0, |&(_, end)| usize::from(end));
         let len = (self.cells.len() - excess).max(tab_end);
-        if len != self.cells.capacity() {
-            let cells = self.cells_mut();
-            cells.truncate(len);
-            cells.shrink_to_fit();
+        if len != self.cells.len() {
+            self.cells = Arc::from(&self.cells[..len]);
         }
     }
 
