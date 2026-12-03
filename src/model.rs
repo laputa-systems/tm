@@ -622,8 +622,8 @@ impl CopySource {
 
     fn restore_at(checkpoint: &TerminalCheckpointV1, size: Size) -> Parser {
         let mut terminal = checkpoint.restore();
-        terminal.apply_control(TerminalControl::Resize(size));
         terminal.parser.screen_mut().set_scrollback(0);
+        terminal.apply_control(TerminalControl::Resize(size));
         terminal.parser
     }
 
@@ -764,6 +764,18 @@ fn linked_clone_opens_at_live_viewport() {
     assert!(alias.copy_mode.is_none());
     assert_eq!(alias.terminal.parser.screen().contents(), "recent\nlive");
     assert_eq!(pane.terminal.parser.screen().scrollback(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_copy_source_shrinks_from_live_rows() {
+    let mut source = PaneTerminal::new(Size::new(20, 4), 16);
+    source.feed(b"old\r\nolder\r\nfirst\r\nsecond\r\nrecent\r\nlive");
+    source.parser.screen_mut().set_scrollback(2);
+
+    let copy = CopySource::new(&source, Size::new(20, 2));
+    assert_eq!(copy.parser.screen().contents(), "recent\nlive");
+    assert_eq!(source.parser.screen().scrollback(), 2);
 }
 
 pub(crate) struct Window {
