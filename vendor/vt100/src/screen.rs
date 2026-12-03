@@ -96,6 +96,70 @@ pub struct Screen {
 }
 
 impl Screen {
+    #[cfg(feature = "std")]
+    pub(crate) fn encode_checkpoint(&self, out: &mut crate::checkpoint::Encoder) -> Option<()> {
+        self.grid.encode_checkpoint(out)?;
+        self.alternate_grid.encode_checkpoint(out)?;
+        out.attrs(self.attrs)?;
+        out.attrs(self.saved_attrs)?;
+        out.write(&[
+            self.modes, self.mouse_protocol_mode as u8, self.mouse_protocol_encoding as u8,
+            self.cursor_style as u8,
+        ])?;
+        let last = self.last_char.map_or(u32::MAX, u32::from);
+        out.write(&last.to_le_bytes())?;
+        out.byte(u8::from(self.hyperlink.is_some()))?;
+        if let Some(link) = &self.hyperlink {
+            out.string(link)?;
+        }
+        Some(())
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn decode_checkpoint(input: &mut crate::checkpoint::Decoder<'_>) -> Option<Self> {
+        let grid = crate::grid::Grid::decode_checkpoint(input, true)?;
+        let alternate_grid = crate::grid::Grid::decode_checkpoint(input, false)?;
+        let attrs = input.attrs()?;
+        let saved_attrs = input.attrs()?;
+        let modes = input.byte()?;
+        if modes & !0b11111 != 0 || grid.size() != alternate_grid.size()
+            || (modes & MODE_ALTERNATE_SCREEN != 0 && alternate_grid.drawing_row(0).is_none())
+        {
+            return None;
+        }
+        let mouse_protocol_mode = match input.byte()? {
+            0 => MouseProtocolMode::None,
+            1 => MouseProtocolMode::Press,
+            2 => MouseProtocolMode::PressRelease,
+            3 => MouseProtocolMode::ButtonMotion,
+            4 => MouseProtocolMode::AnyMotion,
+            _ => return None,
+        };
+        let mouse_protocol_encoding = match input.byte()? {
+            0 => MouseProtocolEncoding::Default,
+            1 => MouseProtocolEncoding::Utf8,
+            2 => MouseProtocolEncoding::Sgr,
+            _ => return None,
+        };
+        let cursor_style = match input.byte()? {
+            0 => CursorStyle::Default,
+            1 => CursorStyle::BlinkBlock,
+            2 => CursorStyle::SteadyBlock,
+            3 => CursorStyle::BlinkUnderline,
+            4 => CursorStyle::SteadyUnderline,
+            5 => CursorStyle::BlinkVerticalBar,
+            6 => CursorStyle::SteadyVerticalBar,
+            _ => return None,
+        };
+        let last = u32::from_le_bytes(input.read(4)?.try_into().ok()?);
+        let last_char = if last == u32::MAX { None } else { Some(char::from_u32(last)?) };
+        let hyperlink = if input.flag()? { Some(Arc::new(input.string()?.into())) } else { None };
+        Some(Self {
+            grid, alternate_grid, attrs, saved_attrs, modes, mouse_protocol_mode,
+            mouse_protocol_encoding, cursor_style, last_char, hyperlink,
+        })
+    }
+
     pub(crate) fn new(
         size: crate::grid::Size,
         scrollback_capacity: usize,
