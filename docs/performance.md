@@ -92,9 +92,37 @@ prefix gave the following medians in a fresh five-pair run:
 | Four-pane synchronized bell | 288.1 | 184.3 |
 | Copy viewport | 90.21 | 74.68 |
 
-The changed delta is 1.87× as fast (46.4% lower cost); it still misses
-the 2× target. The readiness checks passed before and after these pairs and
+This intermediate changed delta was 1.87× as fast (46.4% lower cost).
+The readiness checks passed before and after these pairs and
 `make perf`; the timing spread includes one slower run on each side.
+
+After the resize-wrap correction, a separate GDB profile of the changed
+delta put 56 of 70 stacks in composition, including 30 leaf samples in
+cell fills and 16 in vector extension. Compose into row prefixes directly
+instead of filling a dense grid, writing default tails, and compacting it
+again. Default erasure truncates a row; styled blanks and cells beyond
+an interior gap are still retained. The encoder still compares exact
+cells and only advances its baseline after delivery.
+
+The table below uses five alternating optimized runs per build (40 samples
+× 20 iterations; medians of run medians, range in parentheses). TS1 is
+`b8229e7`; the prior candidate includes the resize-wrap correction
+(`6966af4`). Readiness checks passed before and after the run.
+
+| Workload | TS1 (µs) | With resize-wrap fix (µs) | Row-prefix composition (µs) |
+| --- | ---: | ---: | ---: |
+| One pane | 84.11 (78.59–95.43) | 66.98 (64.52–103.8) | 26.09 (24.73–26.35) |
+| Two panes | 99.92 (90.82–121.7) | 74.72 (73.30–82.76) | 40.22 (38.21–44.55) |
+| Four-pane full frame | 261.4 (241.8–327.7) | 229.4 (221.8–233.0) | 93.19 (87.96–127.4) |
+| Four-pane unchanged delta | 422.0 (390.9–522.0) | 216.0 (209.6–224.7) | 80.48 (71.92–112.9) |
+| Four-pane changed delta | 439.8 (395.9–534.8) | 219.3 (212.9–247.8) | 89.81 (80.29–94.37) |
+| Four-pane synchronized bell | 357.3 (329.4–451.5) | 219.8 (208.7–306.4) | 80.08 (77.57–118.9) |
+| Copy viewport | 108.2 (102.6–133.0) | 89.02 (87.63–89.86) | 68.28 (64.85–104.4) |
+
+The changed delta is **4.90× faster** (79.6% lower median cost); even
+the slowest candidate run median was more than 4× faster than the
+fastest TS1 run median. The separate `make perf` run met the existing
+16 ms / 32 KiB assertions.
 
 Five paired PTY runs per workload verified visible markers. The table lists
 pooled input-to-marker p95 in ms, median terminal output bytes, and median sum
@@ -152,9 +180,26 @@ an exact cgroup high-water mark. Cgroup creation was unavailable.
 Before omitting snapshot tails, the 4/4 RSS ranges did not overlap
 (19,612–20,216 vs. 21,012–21,940 KiB, +6.9% at the median), and PSS
 also increased. Afterward 4/4 sampled RSS is up only 0.7% and PSS 3.2%,
-both within the baseline spread. The 16-pane ranges overlap, but the
-median 16/2 and 16/4 PSS increases are large enough to warrant more
-controlled runs; these layouts are not qualified.
+both within the baseline spread. The 16-pane ranges overlapped, but PSS
+increases warranted a controlled rerun.
+
+With row-prefix composition, 12 alternating pairs at 120×40 waited for
+all 15 secondary pane markers before attaching and for each client to
+receive each of 20 typed responses. A sampler read daemon and client
+`smaps_rollup` in each sweep, with 120 or more sweeps per run; median
+run-p95 sweep duration was 0.36 ms (worst sweep 7.85 ms).
+
+| 16 panes, clients | TS1 sampled peak RSS KiB | TS2 sampled peak RSS KiB | TS1 sampled peak PSS KiB | TS2 sampled peak PSS KiB |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 8,972 (8,656–9,232) | 8,508 (8,412–9,524) | 4,431 (4,131–4,695) | 3,958 (3,887–4,987) |
+| 2 | 12,426 (12,252–12,788) | 12,146 (12,112–13,436) | 5,078.5 (4,999–5,470) | 4,902.5 (4,855–6,046) |
+| 4 | 19,846 (19,464–20,500) | 19,630 (19,508–19,996) | 6,971.5 (6,651–7,682) | 6,814.5 (6,776–7,406) |
+
+The medians are lower at all three client counts. One two-client pair
+exceeded the TS1 range in both metrics; no other two-client pair rose
+more than 5%, and no four-client pair did so. This does not reproduce
+the earlier multi-client regression. Input-to-all-clients p95 was
+16.86 → 16.64, 16.72 → 16.65, and 16.66 → 16.61 ms respectively.
 
 **Needs environment:** macOS arm64 and Linux arm64 performance, and
 unprivileged low-overhead Linux lock timing (this host denies perf events and
