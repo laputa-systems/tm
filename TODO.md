@@ -450,9 +450,9 @@ suites do not cover.
 ### TMUX-71 · P4 · Each pane keeps up to 32 MiB of raw output to work around vt100 gaps
 
 - **Area:** Performance
-- **Where:** `src/server.rs:11716-11719`, `src/server.rs:12006-12008`, `src/server.rs:12445`, `src/server.rs:12548-12614`, `src/server.rs:14744-14745`, `src/copy_mode.rs:2250`, `src/copy_mode.rs:2422`
-- **Problem:** `vt100` drops OSC 8 hyperlinks and tab cells, so each pane retains its raw byte stream (capped at 32 MiB), checkpoints it with a full history pass under the global lock, and clones it on every 8 KiB read while copy mode refreshes live. TMUX-58 and TMUX-59 are its most expensive consumers.
-- **Recommendation:** Keep hyperlink and tab state beside the parser (or in an upgraded or patched `vt100`, see TMUX-67) and retire the raw-stream retention; until then, stop cloning it per read.
+- **Where:** `src/server.rs` (`retain_raw_output`, `checkpoint_raw_output`, and `ServerState::enter_copy_mode`), `src/model.rs` (`Pane::linked_clone`)
+- **Problem:** Live consumers use semantic rows, and live copy refresh no longer clones raw output. Panes still retain up to 32 MiB of raw bytes for frozen copy sources and linked clones; legacy compaction still reads retained history under the server lock.
+- **Recommendation:** In TS4, replace frozen and linked replay with checked terminal checkpoints before retiring the raw buffer.
 - **Fix with:** make-it-fast
 - **Effort:** L
 
