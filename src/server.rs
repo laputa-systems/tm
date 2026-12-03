@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::num::NonZeroU16;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -25,11 +26,13 @@ use crate::config;
 use crate::config::ConfigLine;
 use crate::copy_mode::{
     CopyAction, CopyLineNumberMode, CopyModeKeys, CopyModeOptions, CopyModeState, CopyPromptKind,
-    CopyScrollbarHit, DEFAULT_WORD_SEPARATORS, SelectionMode, display_prompt_input, history_rows,
+    CopyScrollbarHit, DEFAULT_WORD_SEPARATORS, SelectionMode, display_prompt_input,
     scrollbar_geometry_for, scrollbar_hit_for,
 };
+#[cfg(test)]
+use crate::copy_mode::history_rows;
 use crate::cells::display_column_to_char_index;
-use crate::model::{Axis, CopySource, CopySourceParser, EdgeMove, Pane, Rect, Session, Size, Window};
+use crate::model::{Axis, CopySource, EdgeMove, Pane, Rect, Session, Size, Window};
 use crate::protocol::{
     ClientMessage, OptionFlags, PROTOCOL_VERSION, PaneDirection, PaneListScope, Request,
     ServerMessage, WindowStep,
@@ -1192,8 +1195,7 @@ impl RenderBenchmark {
         let pane = &mut self.state.sessions[0].windows[0].panes[0];
         for row in 0..history_rows {
             let line = format!("history row {row} 0123456789 abcdefghijklmnopqrstuvwxyz\r\n");
-            pane.terminal.parser.process(line.as_bytes());
-            pane.raw_output.extend_from_slice(line.as_bytes());
+            pane.terminal.feed(line.as_bytes());
         }
         self.state
             .enter_copy_mode(Some("render-benchmark"), None, false, false, false)
@@ -3826,9 +3828,8 @@ impl ServerState {
             {
                 let _ = self.enter_copy_mode(Some(&target), None, false, true, false);
             }
-            let history_limit = self.history_limit;
             if let Some(pane) = self.find_pane_mut(pane_id) {
-                let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
+                let mut source_parser = copy_source_parser(&mut pane.copy_source);
                 if let Some(mode) = pane.copy_mode.as_mut() {
                     let parser = source_parser
                         .as_deref_mut()
@@ -3884,9 +3885,8 @@ impl ServerState {
             let _ = self.enter_copy_mode(Some(&target), None, false, false, false);
         }
         if release && dragging {
-            let history_limit = self.history_limit;
             if let Some(pane) = self.find_pane_mut(pane_id) {
-                let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
+                let mut source_parser = copy_source_parser(&mut pane.copy_source);
                 if let Some(mode) = pane.copy_mode.as_mut() {
                     let parser = source_parser
                         .as_deref_mut()
@@ -3910,9 +3910,8 @@ impl ServerState {
             let target = format!("%{pane_id}");
             let _ = self.select_pane(Some(&target), PaneDirection::Target, None, None, None);
         }
-        let history_limit = self.history_limit;
         if let Some(pane) = self.find_pane_mut(pane_id) {
-            let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
+            let mut source_parser = copy_source_parser(&mut pane.copy_source);
             if let Some(mode) = pane.copy_mode.as_mut() {
                 let parser = source_parser
                     .as_deref_mut()
@@ -3981,8 +3980,7 @@ impl ServerState {
         if !in_scrollbar {
             return None;
         }
-        let source = replayed_copy_source_parser(pane, self.history_limit);
-        let parser = source.as_ref().unwrap_or(&pane.terminal.parser);
+        let parser = pane.copy_source.as_ref().map_or(&pane.terminal.parser, |source| &source.parser);
         if let Some(mode) = pane.copy_mode.as_ref() {
             Some(mode.scrollbar_hit(parser, local_row))
         } else {
@@ -3999,8 +3997,7 @@ impl ServerState {
     }
 
     fn copy_mode_scrollbar_slider_offset(&self, pane: &Pane, row: usize) -> Option<usize> {
-        let source = replayed_copy_source_parser(pane, self.history_limit);
-        let parser = source.as_ref().unwrap_or(&pane.terminal.parser);
+        let parser = pane.copy_source.as_ref().map_or(&pane.terminal.parser, |source| &source.parser);
         if let Some(mode) = pane.copy_mode.as_ref() {
             return mode.scrollbar_slider_offset(parser, row);
         }
@@ -4020,8 +4017,7 @@ impl ServerState {
         local_col: usize,
         button: u16,
     ) -> MouseContext {
-        let source = replayed_copy_source_parser(pane, self.history_limit);
-        let parser = source.as_ref().unwrap_or(&pane.terminal.parser);
+        let parser = pane.copy_source.as_ref().map_or(&pane.terminal.parser, |source| &source.parser);
         let screen = parser.screen();
         let (viewport_start, separators) = pane.copy_mode.as_ref().map_or(
             (screen.scrollback_len(), DEFAULT_WORD_SEPARATORS),
@@ -5575,6 +5571,8 @@ impl ServerState {
         page: bool,
     ) -> CommandResult {
         let (session_index, window_index, pane_id) = self.resolve_pane_target(target)?;
+        let rect = self.find_pane(pane_id)
+            .ok_or_else(|| "target pane no longer exists".to_owned())?.rect;
         let source_snapshot = source
             .map(|source| {
                 self.resolve_pane_target(Some(source))
@@ -5583,15 +5581,8 @@ impl ServerState {
             .transpose()?
             .filter(|source_id| *source_id != pane_id)
             .and_then(|source_id| {
-                self.find_pane(source_id).map(|pane| CopySource {
-                    raw_output: if pane.raw_output.is_empty() {
-                        pane.terminal.parser.screen().contents().into_bytes()
-                    } else {
-                        pane.raw_output.clone()
-                    },
-                    history_floor: pane.terminal.history_floor,
-                    parser: None,
-                })
+                self.find_pane(source_id)
+                    .map(|pane| CopySource::new(&pane.terminal, Size::new(rect.cols, rect.rows)))
             });
         let pane_mode_clients = self
             .clients
@@ -5615,7 +5606,6 @@ impl ServerState {
             .get("wrap-search")
             .or_else(|| self.global_options.get("wrap-search"))
             .is_none_or(|value| parse_on_off(value).unwrap_or(true));
-        let history_limit = self.history_limit;
         let line_number_mode = window
             .options
             .get("copy-mode-line-numbers")
@@ -5639,13 +5629,12 @@ impl ServerState {
             },
             &prompt_history,
             source_snapshot,
-            history_limit,
         );
         if let Some(mode) = pane.copy_mode.as_mut() {
             mode.set_line_number_mode(line_number_mode);
         }
         if page && let Some(pane) = self.find_pane_mut(pane_id) {
-            let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
+            let mut source_parser = copy_source_parser(&mut pane.copy_source);
             if let Some(mode) = pane.copy_mode.as_mut() {
                 let parser = source_parser
                     .as_deref_mut()
@@ -6252,7 +6241,6 @@ impl ServerState {
         if self.find_pane_location(pane_id).is_none() {
             return Err(format!("can't find pane: %{pane_id}"));
         }
-        let history_limit = self.history_limit;
         let (
             result,
             append,
@@ -6269,7 +6257,7 @@ impl ServerState {
                 return Err("not in a mode".to_owned());
             };
             let source_active = pane.copy_source.is_some();
-            let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
+            let mut source_parser = copy_source_parser(&mut pane.copy_source);
             let parser = source_parser
                 .as_deref_mut()
                     .unwrap_or(&mut pane.terminal.parser);
@@ -9031,7 +9019,6 @@ impl ServerState {
         pane.terminal = terminal::PaneTerminal::new(size, self.history_limit);
         pane.copy_mode = None;
         pane.copy_source = None;
-        pane.raw_output.clear();
         pane.dead = false;
         pane.command = if empty {
             String::new()
@@ -9314,17 +9301,6 @@ impl ServerState {
         Ok(String::new())
     }
 
-    fn prepare_display_copy_sources(&mut self, session_id: u64) -> Option<()> {
-        let session = self.sessions.iter_mut().find(|session| session.id == session_id)?;
-        let window = session.windows.iter_mut().find(|window| window.index == session.active_window)?;
-        for pane in &mut window.panes {
-            if pane.copy_mode.is_some() {
-                ensure_copy_source_parser(&mut pane.copy_source, pane.rect, self.history_limit);
-            }
-        }
-        Some(())
-    }
-
     fn display_snapshot(&self, session_id: u64, client_id: Option<u64>) -> Option<DisplaySnapshot<'_>> {
         let session = self.sessions.iter().find(|session| session.id == session_id)?;
         let window = session.active_window()?;
@@ -9344,7 +9320,6 @@ impl ServerState {
             client,
             options: &self.global_options,
             message: self.last_message.as_deref(),
-            history_limit: self.history_limit,
             modes,
             forced_sync_revision: self.forced_sync_revision,
         })
@@ -9355,7 +9330,6 @@ impl ServerState {
         session_id: u64,
         client_id: u64,
     ) -> Option<(PendingFrame, Option<u64>)> {
-        self.prepare_display_copy_sources(session_id)?;
         let snapshot = self.display_snapshot(session_id, Some(client_id))?;
         let effect = snapshot.client?.effects.front(self.render_revision);
         let effect_id = effect.map(|record| record.id);
@@ -9398,7 +9372,6 @@ impl ServerState {
         client_id: u64,
         clear: bool,
     ) -> Option<(DisplayFrame, Option<u64>)> {
-        self.prepare_display_copy_sources(session_id)?;
         let snapshot = self.display_snapshot(session_id, Some(client_id))?;
         let effect = snapshot.client?.effects.front(self.render_revision);
         let effect_id = effect.map(|record| record.id);
@@ -9440,7 +9413,6 @@ impl ServerState {
             Some(frame.bytes)
         } else {
             let effect = self.clipboard_pending.take().and_then(|data| clipboard_effect(&data));
-            self.prepare_display_copy_sources(session_id)?;
             let snapshot = self.display_snapshot(session_id, None)?;
             Some(snapshot.compose(clear, effect.as_ref().map(Effect::bytes)).bytes)
         }
@@ -10297,47 +10269,8 @@ impl Drop for CopySourceView<'_> {
     }
 }
 
-fn copy_source_parser(
-    source: &mut Option<CopySource>,
-    rect: Rect,
-    history_limit: usize,
-) -> Option<CopySourceView<'_>> {
-    Some(CopySourceView(ensure_copy_source_parser(source, rect, history_limit)?))
-}
-
-fn ensure_copy_source_parser(
-    source: &mut Option<CopySource>,
-    rect: Rect,
-    history_limit: usize,
-) -> Option<&mut Parser> {
-    let source = source.as_mut()?;
-    let (rows, cols) = (rect.rows.max(1), rect.cols.max(1));
-    if source.parser.as_ref().is_some_and(|cached| {
-        cached.rows != rows || cached.cols != cols || cached.history_limit != history_limit
-    }) {
-        source.parser = None;
-    }
-    let cached = match &mut source.parser {
-        Some(cached) => cached,
-        empty => {
-            let mut parser = Parser::new(NonZeroU16::new(rows).unwrap(), NonZeroU16::new(cols).unwrap(), history_limit);
-            terminal::replay(&mut parser, &source.raw_output);
-            empty.insert(CopySourceParser {
-                rows,
-                cols,
-                history_limit,
-                parser,
-            })
-        }
-    };
-    Some(&mut cached.parser)
-}
-
-fn replayed_copy_source_parser(pane: &Pane, history_limit: usize) -> Option<Parser> {
-    let source = pane.copy_source.as_ref()?;
-    let mut parser = Parser::new(NonZeroU16::new(pane.rect.rows.max(1)).unwrap(), NonZeroU16::new(pane.rect.cols.max(1)).unwrap(), history_limit);
-    terminal::replay(&mut parser, &source.raw_output);
-    Some(parser)
+fn copy_source_parser(source: &mut Option<CopySource>) -> Option<CopySourceView<'_>> {
+    Some(CopySourceView(&mut source.as_mut()?.parser))
 }
 
 fn mouse_word_at(line: &str, column: usize, separators: &str) -> String {
@@ -10628,7 +10561,6 @@ fn pane_scrollbar_layout(
     pane: &Pane,
     window_options: &HashMap<String, String>,
     global: &HashMap<String, String>,
-    history_limit: usize,
 ) -> Option<PaneScrollbarLayout> {
     let scrollbar_mode =
         effective_pane_option(pane, window_options, global, "pane-scrollbars").unwrap_or("off");
@@ -10642,8 +10574,7 @@ fn pane_scrollbar_layout(
         return None;
     }
 
-    let source = replayed_copy_source_parser(pane, history_limit);
-    let parser = source.as_ref().unwrap_or(&pane.terminal.parser);
+    let parser = pane.copy_source.as_ref().map_or(&pane.terminal.parser, |source| &source.parser);
     let viewport_rows = usize::from(parser.screen().size().0.get()).max(1);
     let max_scroll = parser.screen().scrollback_len();
     let total_rows = max_scroll.saturating_add(viewport_rows);
@@ -10683,9 +10614,8 @@ fn pane_content_rect(
     pane: &Pane,
     window_options: &HashMap<String, String>,
     global: &HashMap<String, String>,
-    history_limit: usize,
 ) -> Rect {
-    let Some(layout) = pane_scrollbar_layout(pane, window_options, global, history_limit) else {
+    let Some(layout) = pane_scrollbar_layout(pane, window_options, global) else {
         return pane.rect;
     };
     if !layout.reserve_content {
@@ -10720,9 +10650,8 @@ fn render_pane_scrollbar(
     pane: &Pane,
     window_options: &HashMap<String, String>,
     global: &HashMap<String, String>,
-    history_limit: usize,
 ) {
-    let Some(layout) = pane_scrollbar_layout(pane, window_options, global, history_limit) else {
+    let Some(layout) = pane_scrollbar_layout(pane, window_options, global) else {
         return;
     };
     let style = effective_pane_option(pane, window_options, global, "pane-scrollbars-style")
@@ -11727,7 +11656,6 @@ fn execute_request_inner(
                 .find_pane_mut(pane_id)
                 .ok_or_else(|| "target pane no longer exists".to_owned())?;
             pane.terminal.apply_control(terminal::TerminalControl::ClearHistory);
-            checkpoint_raw_output(pane);
             pane.copy_mode = None;
             pane.copy_source = None;
             Ok(String::new())
@@ -12120,7 +12048,6 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, mut reader:
                                 .pane_pipes
                                 .get(&pane_id)
                                 .map(|pipe| pipe.sender.clone());
-                            let history_limit = state.history_limit;
                             for pane in state
                                 .sessions
                                 .iter_mut()
@@ -12131,7 +12058,6 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, mut reader:
                                 let focus_requested = pane.terminal.output_state.focus_events();
                                 pane.terminal.feed(&buffer[..length]);
                                 focus_changed |= focus_requested != pane.terminal.output_state.focus_events();
-                                retain_raw_output(pane, &buffer[..length], history_limit);
                                 let metadata = pane.terminal.output_state.take_metadata();
                                 if let Some(path) = metadata.path {
                                     pane.current_path = Some(path);
@@ -12253,75 +12179,6 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, mut reader:
             Pty::reap(pid);
         })
         .ok();
-}
-
-const RAW_OUTPUT_MIN_BUDGET: usize = 1 << 20;
-const RAW_OUTPUT_MAX_BUDGET: usize = 32 << 20;
-
-fn raw_output_budget(cols: u16, history_limit: usize) -> usize {
-    history_limit
-        .saturating_mul((usize::from(cols) + 16) * 2)
-        .clamp(RAW_OUTPUT_MIN_BUDGET, RAW_OUTPUT_MAX_BUDGET)
-}
-
-fn retain_raw_output(pane: &mut Pane, bytes: &[u8], history_limit: usize) {
-    pane.raw_output.extend_from_slice(bytes);
-    let (_, cols) = pane.terminal.parser.screen().size();
-    if pane.raw_output.len() > raw_output_budget(cols.get(), history_limit) {
-        checkpoint_raw_output(pane);
-    }
-}
-
-fn checkpoint_raw_output(pane: &mut Pane) {
-    let (rows, alternate) = {
-        let screen = pane.terminal.parser.screen();
-        let (rows, _) = screen.size();
-        (rows, screen.alternate_screen())
-    };
-    let wrap = pane.terminal.output_state.wrap_enabled();
-    let pending = pane.terminal.output_state.pending().to_vec();
-    let mut checkpoint = Vec::new();
-    let mut history = if alternate {
-        Vec::new()
-    } else {
-        let (mut history, _) = history_rows(&mut pane.terminal.parser);
-        let floor = pane.terminal.history_floor.min(history.len());
-        history.drain(..floor);
-        history
-    };
-    let retained_history = history.len();
-    if !history.is_empty() {
-        checkpoint.extend_from_slice(b"\x1b[?7l");
-        for (index, row) in history.drain(..).enumerate() {
-            if index > 0 {
-                checkpoint.extend_from_slice(b"\r\n");
-            }
-            checkpoint.extend_from_slice(row.trim_end().as_bytes());
-        }
-        checkpoint.extend_from_slice(
-            format!("\x1b[{}S", retained_history.min(usize::from(rows.get()))).as_bytes(),
-        );
-    }
-    checkpoint.extend_from_slice(if wrap {
-        b"\x1b[?7h"
-    } else {
-        b"\x1b[?7l"
-    });
-    if alternate {
-        checkpoint.extend_from_slice(b"\x1b[?1049h");
-    }
-    let screen = pane.terminal.parser.screen();
-    checkpoint.extend_from_slice(screen.state_formatted().as_bytes());
-    checkpoint.extend_from_slice(screen.cursor_state_formatted().as_bytes());
-    if pane.terminal.output_state.focus_events() {
-        checkpoint.extend_from_slice(b"\x1b[?1004h");
-    }
-    if pane.terminal.output_state.extended_keys() {
-        checkpoint.extend_from_slice(b"\x1b[>4;2m");
-    }
-    checkpoint.extend_from_slice(&pending);
-    pane.raw_output = checkpoint;
-    pane.terminal.history_floor = 0;
 }
 
 fn unix_time() -> i64 {
@@ -14116,8 +13973,7 @@ fn format_pane(options: FormatPaneOptions<'_>) -> String {
     let (copy_cursor_word, copy_cursor_line, copy_cursor_hyperlink) = mode.map_or_else(
         || (String::new(), String::new(), String::new()),
         |mode| {
-            let source = replayed_copy_source_parser(pane, 10_000);
-            let parser = source.as_ref().unwrap_or(&pane.terminal.parser);
+            let parser = pane.copy_source.as_ref().map_or(&pane.terminal.parser, |source| &source.parser);
             let (viewport_row, viewport_col) = mode.cursor_viewport(parser);
             let screen = parser.screen();
             let floor = screen.scrollback_len().saturating_sub(mode.position_limit(parser));
@@ -15008,11 +14864,10 @@ fn copy_input_actions(
         } else if matches!(keys, CopyModeKeys::Vi) && matches!(bytes[index], b'#' | b'*') {
             let forward = bytes[index] == b'*';
             index += 1;
-            let history_limit = state.history_limit;
             let word = state
                 .find_pane_mut(pane_id)
                 .map_or_else(String::new, |pane| {
-                    let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
+                    let mut source_parser = copy_source_parser(&mut pane.copy_source);
                     let parser = source_parser
                         .as_deref_mut()
                     .unwrap_or(&mut pane.terminal.parser);
@@ -16526,7 +16381,6 @@ mod tests {
             .first_mut()
             .expect("render pane");
         pane.terminal.parser.process(b"one\ntwo\nthree\nfour\n");
-        pane.raw_output = b"one\ntwo\nthree\nfour\n".to_vec();
         state
             .enter_copy_mode(Some("render-copy"), None, false, false,  false)
             .expect("enter copy mode");
@@ -16605,7 +16459,6 @@ mod tests {
         );
         let pane = state.find_pane_mut(pane_id).expect("redraw pane");
         pane.terminal.parser.process(output.as_bytes());
-        pane.raw_output = output.as_bytes().to_vec();
         let session_id = state.sessions[0].id;
         state
             .enter_copy_mode(Some("redraw-tail"), None, false, true,  false)
@@ -16692,9 +16545,7 @@ mod tests {
         let source_id = panes[0].id;
         let target_id = panes[1].id;
         panes[0].terminal.parser.process(b"SOURCE LINE\n");
-        panes[0].raw_output = b"SOURCE LINE\n".to_vec();
         panes[1].terminal.parser.process(b"TARGET LINE\n");
-        panes[1].raw_output = b"TARGET LINE\n".to_vec();
 
         state
             .enter_copy_mode(
@@ -16727,9 +16578,9 @@ mod tests {
                 .expect("render resized source copy mode");
             assert!(frame.bytes.windows(b"SOURCE LINE".len()).filter(|bytes| *bytes == b"SOURCE LINE").count() >= 2);
             let pane = state.find_pane(target_id).expect("target pane");
-            let cached = pane.copy_source.as_ref().and_then(|source| source.parser.as_ref())
-                .expect("retain the source parser between redraws");
-            assert_eq!((cached.rows, cached.cols), (pane.rect.rows, pane.rect.cols));
+            let cached = pane.copy_source.as_ref().expect("retain the source parser between redraws");
+            let (rows, cols) = cached.parser.screen().size();
+            assert_eq!((rows.get(), cols.get()), (pane.rect.rows, pane.rect.cols));
         }
         state.display_snapshot(session_id, Some(client_id)).unwrap()
             .assert_direct_equivalence(Size::new(40, 7));
@@ -16759,7 +16610,6 @@ mod tests {
         let pane = state.find_pane_mut(pane_id).expect("copy format pane");
         let output = b"\x1b]8;;https://example.com\x1b\\alpha beta\x1b]8;;\x1b\\\nsecond line\n";
         pane.terminal.parser.process(output);
-        pane.raw_output = output.to_vec();
         state
             .enter_copy_mode(Some("copy-format"), None, false, false,  false)
             .expect("enter copy format mode");
@@ -16802,7 +16652,6 @@ mod tests {
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("line number pane");
         pane.terminal.parser.process(b"zero\none\ntwo\nthree\n");
-        pane.raw_output = b"zero\none\ntwo\nthree\n".to_vec();
 
         state
             .set_global_option("copy-mode-line-numbers", "absolute")
@@ -16936,7 +16785,6 @@ mod tests {
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("clipboard pane");
         pane.terminal.parser.process(b"copy me\n");
-        pane.raw_output = b"copy me\n".to_vec();
         state
             .enter_copy_mode(Some("clipboard"), None, false, false,  false)
             .expect("enter clipboard copy mode");
@@ -16996,7 +16844,6 @@ mod tests {
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("clipboard flag pane");
         pane.terminal.parser.process(b"copy me without clipboard\n");
-        pane.raw_output = b"copy me without clipboard\n".to_vec();
         state
             .enter_copy_mode(Some("clipboard-flag"), None, false, false,  false)
             .expect("enter clipboard flag copy mode");
@@ -17048,7 +16895,6 @@ mod tests {
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("copy refresh pane");
         pane.terminal.parser.process(b"refresh me\n");
-        pane.raw_output = b"refresh me\n".to_vec();
         state
             .enter_copy_mode(Some("copy-refresh"), None, false, false,  false)
             .expect("enter copy refresh mode");
@@ -17111,7 +16957,6 @@ mod tests {
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("refresh-now pane");
         pane.terminal.parser.process(b"first\nsecond\n");
-        pane.raw_output = b"first\nsecond\n".to_vec();
         state
             .enter_copy_mode(Some("copy-refresh-now"), None, false, false,  false)
             .expect("enter refresh-now copy mode");
@@ -17125,7 +16970,6 @@ mod tests {
             .find_pane_mut(pane_id)
             .expect("refresh-from-pane output pane");
         pane.terminal.parser.process(b"third\n");
-        pane.raw_output.extend_from_slice(b"third\n");
         state
             .execute_copy_action(pane_id, CopyAction::RefreshFromPane, 1)
             .expect("refresh live output");
@@ -17834,7 +17678,6 @@ bind -T copy-mode C-a send -X end-of-line
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("copy key table pane");
         pane.terminal.parser.process(b"alpha\n");
-        pane.raw_output = b"alpha\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("copy-key-table"), Size::new(40, 8))
             .expect("register copy key table client");
@@ -17882,7 +17725,6 @@ bind -T copy-mode C-a send -X end-of-line
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("copy prompt edit pane");
         pane.terminal.parser.process(b"alpha beta\n");
-        pane.raw_output = b"alpha beta\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("copy-prompt-edit"), Size::new(40, 8))
             .expect("register copy prompt edit client");
@@ -17948,7 +17790,6 @@ bind -T copy-mode C-a send -X end-of-line
             .find_pane_mut(pane_id)
             .expect("copy search prefill pane");
         pane.terminal.parser.process(output);
-        pane.raw_output = output.to_vec();
         let (_, client_id) = state
             .register_client(Some("copy-search-prefill"), Size::new(40, 8))
             .expect("register copy search prefill client");
@@ -18000,7 +17841,6 @@ bind -T copy-mode C-a send -X end-of-line
             .find_pane_mut(pane_id)
             .expect("copy prompt behavior pane");
         pane.terminal.parser.process(b"alpha beta\n");
-        pane.raw_output = b"alpha beta\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("copy-prompt-behavior"), Size::new(40, 8))
             .expect("register copy prompt behavior client");
@@ -18150,7 +17990,6 @@ bind -T copy-mode C-a send -X end-of-line
             .find_pane_mut(pane_id)
             .expect("attached copy key pane");
         pane.terminal.parser.process(b"abcdef\n");
-        pane.raw_output = b"abcdef\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("attached-copy-keys"), Size::new(30, 6))
             .expect("register attached copy key client");
@@ -18233,7 +18072,6 @@ bind -T copy-mode C-a send -X end-of-line
             .find_pane_mut(pane_id)
             .expect("modified copy key pane");
         pane.terminal.parser.process(b"one\ntwo\nthree\nfour\n");
-        pane.raw_output = b"one\ntwo\nthree\nfour\n".to_vec();
         state
             .enter_copy_mode(
                 Some("attached-copy-modifiers"),
@@ -18285,7 +18123,6 @@ bind -T copy-mode C-a send -X end-of-line
             .find_pane_mut(pane_id)
             .expect("attached vi selection pane");
         pane.terminal.parser.process(b"abcdef\n");
-        pane.raw_output = b"abcdef\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("attached-vi-selection"), Size::new(30, 6))
             .expect("register attached vi selection client");
@@ -18342,7 +18179,6 @@ bind -T copy-mode C-a send -X end-of-line
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("attached vi r pane");
         pane.terminal.parser.process(b"abcdef\n");
-        pane.raw_output = b"abcdef\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("attached-vi-r"), Size::new(30, 6))
             .expect("register attached vi r client");
@@ -18387,7 +18223,6 @@ bind -T copy-mode C-a send -X end-of-line
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("copy-line state pane");
         pane.terminal.parser.process(b"alpha beta\n");
-        pane.raw_output = b"alpha beta\n".to_vec();
         state
             .enter_copy_mode(Some("copy-line-state"), None, false, false,  false)
             .expect("enter copy-line state mode");
@@ -18501,7 +18336,6 @@ bind -r Right next-window
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("mouse pane");
         pane.terminal.parser.process(b"zero\none\ntwo\nthree\nfour\nfive\n");
-        pane.raw_output = b"zero\none\ntwo\nthree\nfour\nfive\n".to_vec();
         state
             .enter_copy_mode(Some("mouse"), None, false, false,  false)
             .expect("enter mouse copy mode");
@@ -18627,7 +18461,6 @@ bind -r Right next-window
             .collect::<String>();
         let pane = state.find_pane_mut(pane_id).expect("wheel selection pane");
         pane.terminal.parser.process(output.as_bytes());
-        pane.raw_output = output.into_bytes();
         state
             .enter_copy_mode(Some("wheel-selection"), None, false, false,  false)
             .expect("enter wheel selection copy mode");
@@ -18700,7 +18533,6 @@ bind -r Right next-window
             .collect::<String>();
         let pane = state.find_pane_mut(pane_id).expect("scrollbar mouse pane");
         pane.terminal.parser.process(output.as_bytes());
-        pane.raw_output = output.into_bytes();
         state
             .enter_copy_mode(Some("scrollbar-mouse"), None, false, true,  false)
             .expect("enter scrollbar copy mode");
@@ -18792,7 +18624,6 @@ bind -r Right next-window
             .collect::<String>();
         let pane = state.find_pane_mut(pane_id).expect("scrollbar grab pane");
         pane.terminal.parser.process(output.as_bytes());
-        pane.raw_output = output.into_bytes();
         state
             .enter_copy_mode(Some("scrollbar-grab"), None, false, true,  false)
             .expect("enter scrollbar grab copy mode");
@@ -18869,7 +18700,6 @@ bind -r Right next-window
             .collect::<String>();
         let pane = state.find_pane_mut(pane_id).expect("scrollbar render pane");
         pane.terminal.parser.process(output.as_bytes());
-        pane.raw_output = output.into_bytes();
         let session_id = state.sessions[0].id;
         let rendered = state
             .render_session(session_id, None)
@@ -18921,7 +18751,6 @@ bind -r Right next-window
             .collect::<String>();
         let pane = state.find_pane_mut(pane_id).expect("copy scrollbar pane");
         pane.terminal.parser.process(output.as_bytes());
-        pane.raw_output = output.into_bytes();
         state
             .enter_copy_mode(
                 Some("scrollbar-copy-render"),
@@ -19017,7 +18846,6 @@ bind -r Right next-window
             .collect::<String>();
         let pane = state.find_pane_mut(pane_id).expect("left scrollbar pane");
         pane.terminal.parser.process(output.as_bytes());
-        pane.raw_output = output.into_bytes();
         let session_id = state.sessions[0].id;
         let rendered = state
             .render_session(session_id, None)
@@ -19132,7 +18960,6 @@ bind -r Right next-window
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("copy command pane");
         pane.terminal.parser.process(b"alpha beta\n");
-        pane.raw_output = b"alpha beta\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("copy-command"), Size::new(30, 6))
             .expect("register copy command client");
@@ -19203,7 +19030,6 @@ bind -r Right next-window
             .find_pane_mut(pane_id)
             .expect("incremental search pane");
         pane.terminal.parser.process(output);
-        pane.raw_output = output.to_vec();
         state
             .enter_copy_mode(Some("incremental-origin"), None, false, true,  false)
             .expect("enter incremental copy mode");
@@ -19269,7 +19095,6 @@ bind -r Right next-window
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("mouse click pane");
         pane.terminal.parser.process(b"alpha beta\n");
-        pane.raw_output = b"alpha beta\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("mouse-clicks"), Size::new(30, 6))
             .expect("register mouse click client");
@@ -19314,7 +19139,6 @@ bind -r Right next-window
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("mouse drag pane");
         pane.terminal.parser.process(b"alpha beta\n");
-        pane.raw_output = b"alpha beta\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("mouse-drag"), Size::new(30, 6))
             .expect("register mouse drag client");
@@ -19416,7 +19240,6 @@ bind -r Right next-window
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("wide mouse pane");
         pane.terminal.parser.process("abc中\n".as_bytes());
-        pane.raw_output = "abc中\n".as_bytes().to_vec();
         state
             .enter_copy_mode(Some("mouse-wide"), None, false, false,  false)
             .expect("enter wide mouse copy mode");
@@ -19539,7 +19362,6 @@ bind -r Right next-window
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("mouse format pane");
         pane.terminal.parser.process(b"alpha beta gamma\n");
-        pane.raw_output = b"alpha beta gamma\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("mouse-format"), Size::new(30, 6))
             .expect("register mouse format client");
@@ -19628,8 +19450,7 @@ bind -r Right next-window
             .expect("create mouse hyperlink session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("mouse hyperlink pane");
-        pane.raw_output = b"\x1b]8;;https://example.com\x1b\\LINKED\x1b]8;;\x1b\\\n".to_vec();
-        pane.terminal.parser.process(&pane.raw_output);
+        pane.terminal.feed(b"\x1b]8;;https://example.com\x1b\\LINKED\x1b]8;;\x1b\\\n");
         let (_, client_id) = state
             .register_client(Some("mouse-hyperlink"), Size::new(30, 6))
             .expect("register mouse hyperlink client");
@@ -19763,14 +19584,11 @@ bind -r Right next-window
             let output = format!("LINE_{line:03}\r\n");
             pane.terminal.output_state
                 .process(&mut pane.terminal.parser, output.as_bytes());
-            pane.raw_output.extend_from_slice(output.as_bytes());
         }
         let (expected_history, expected_live) = history_rows(&mut pane.terminal.parser);
         let expected_contents = pane.terminal.parser.screen().contents_formatted();
-        checkpoint_raw_output(pane);
 
-        let mut replayed = Parser::new(NonZeroU16::new(5).unwrap(), NonZeroU16::new(20).unwrap(), 10_000);
-        terminal::replay(&mut replayed, &pane.raw_output);
+        let mut replayed = terminal::TerminalCheckpointV1::after_effects(&pane.terminal).into_terminal().parser;
         let (history, live) = history_rows(&mut replayed);
         assert_eq!(history, expected_history);
         assert_eq!(live, expected_live);
@@ -19807,16 +19625,14 @@ bind -r Right next-window
             b"\x07wide\xe7\x95\x8c\r\n".as_slice(),
         ] {
             pane.terminal.output_state.process(&mut pane.terminal.parser, chunk);
-            retain_raw_output(pane, chunk, 100);
         }
-        checkpoint_raw_output(pane);
+        let mut restored = terminal::TerminalCheckpointV1::after_effects(&pane.terminal).into_terminal();
         for chunk in [b"\x1b[31mred\x1b[0m tail".as_slice(), b"\r\nnext".as_slice()] {
-            pane.terminal.output_state.process(&mut pane.terminal.parser, chunk);
-            retain_raw_output(pane, chunk, 100);
+            pane.terminal.feed(chunk);
+            restored.feed(chunk);
         }
 
-        let mut replayed = Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(12).unwrap(), 100);
-        terminal::replay(&mut replayed, &pane.raw_output);
+        let replayed = restored.parser;
         assert_eq!(
             replayed.screen().contents_formatted(),
             pane.terminal.parser.screen().contents_formatted()
@@ -19828,7 +19644,7 @@ bind -r Right next-window
     }
 
     #[test]
-    fn alternate_screen_checkpoint_replays_the_alternate_view() {
+    fn alternate_screen_checkpoint_preserves_the_alternate_view() {
         let shared = Arc::new(Mutex::new(ServerState::new()));
         let mut state = shared.lock().expect("server state lock");
         state
@@ -19851,11 +19667,8 @@ bind -r Right next-window
         let pane = state.find_pane_mut(pane_id).expect("alternate checkpoint pane");
         let output = b"normal\x1b[?1049hALT\x1b[2;3Hview";
         pane.terminal.output_state.process(&mut pane.terminal.parser, output);
-        retain_raw_output(pane, output, 100);
-        checkpoint_raw_output(pane);
 
-        let mut replayed = Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(12).unwrap(), 100);
-        terminal::replay(&mut replayed, &pane.raw_output);
+        let replayed = terminal::TerminalCheckpointV1::after_effects(&pane.terminal).into_terminal().parser;
         assert!(replayed.screen().alternate_screen());
         assert_eq!(
             replayed.screen().contents_formatted(),
@@ -19868,7 +19681,7 @@ bind -r Right next-window
     }
 
     #[test]
-    fn raw_output_checkpoint_replays_the_live_terminal_state() {
+    fn checkpoint_preserves_live_and_frozen_terminal_state() {
         let shared = Arc::new(Mutex::new(ServerState::new()));
         let mut state = shared.lock().expect("server state lock");
         state
@@ -19893,30 +19706,18 @@ bind -r Right next-window
             .process(b"\x1b[31mred\x1b[0m\r\nsecond\x1b[2;4Htail");
         let expected_contents = pane.terminal.parser.screen().contents();
         let expected_cursor = pane.terminal.parser.screen().cursor_position();
-        checkpoint_raw_output(pane);
 
-        assert!(!pane.raw_output.is_empty());
-        let mut replayed = Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(20).unwrap(), 100);
-        terminal::replay(&mut replayed, &pane.raw_output);
+        let replayed = terminal::TerminalCheckpointV1::after_effects(&pane.terminal).into_terminal().parser;
         assert_eq!(replayed.screen().contents(), expected_contents);
         assert_eq!(replayed.screen().cursor_position(), expected_cursor);
 
-        pane.terminal.history_floor = 7;
-        pane.terminal.parser.process(b"\x1b[2J\x1b[Hcheckpoint");
-        let budget = raw_output_budget(pane.terminal.parser.screen().size().1.get(), 10_000);
-        retain_raw_output(pane, &vec![b'x'; budget + 1], 10_000);
-        assert!(pane.raw_output.len() < budget);
-        assert_eq!(pane.terminal.history_floor, 0);
-        let mut replayed = Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(20).unwrap(), 100);
-        terminal::replay(&mut replayed, &pane.raw_output);
-        assert_eq!(
-            replayed.screen().contents(),
-            pane.terminal.parser.screen().contents()
-        );
+        pane.terminal.feed(b"\x1b[2J\x1b[Hchanged");
+        assert_eq!(replayed.screen().contents(), expected_contents);
+        assert_ne!(replayed.screen().contents(), pane.terminal.parser.screen().contents());
     }
 
     #[test]
-    fn clear_history_keeps_live_and_replayed_terminal_state_aligned() {
+    fn clear_history_keeps_live_and_checkpointed_terminal_state_aligned() {
         let shared = Arc::new(Mutex::new(ServerState::new()));
         let mut state = shared.lock().expect("server state lock");
         state
@@ -19939,7 +19740,6 @@ bind -r Right next-window
         let pane = state.find_pane_mut(pane_id).expect("clear-history pane");
         let output = b"old-0\r\nold-1\r\nold-2\r\nold-3\r\nvisible\x1b[2;4Htail";
         pane.terminal.parser.process(output);
-        pane.raw_output = output.to_vec();
 
         execute_request(
             &mut state,
@@ -19952,8 +19752,7 @@ bind -r Right next-window
         .expect("clear history");
 
         let pane = state.find_pane(pane_id).expect("cleared pane");
-        let mut replayed = Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(20).unwrap(), 100);
-        terminal::replay(&mut replayed, &pane.raw_output);
+        let replayed = terminal::TerminalCheckpointV1::after_effects(&pane.terminal).into_terminal().parser;
         assert_eq!(
             replayed.screen().contents(),
             pane.terminal.parser.screen().contents()
@@ -19965,15 +19764,13 @@ bind -r Right next-window
     }
 
     #[test]
-    fn capture_retains_styled_wrapped_links_after_legacy_checkpoint_and_resize() {
+    fn capture_retains_styled_wrapped_links_after_checkpoint_and_resize() {
         let size = Size::new(12, 3);
         let mut pane = Pane::empty(0, 0, size).expect("create checkpoint fixture pane");
         let line = b"\x1b[31m\x1b]8;id=history;https://example.test\x07A\tBCDEZ\x1b]8;;\x07\x1b[0m\r\n";
         pane.terminal.feed(line);
         pane.terminal.feed(b"next\r\nafter\r\nlast\r\n");
-        pane.raw_output.resize(raw_output_budget(size.cols(), 10_000), b'x');
-        retain_raw_output(&mut pane, b"!", 10_000);
-        assert!(pane.raw_output.len() < raw_output_budget(size.cols(), 10_000));
+        pane.terminal = terminal::TerminalCheckpointV1::after_effects(&pane.terminal).into_terminal();
         pane.terminal.apply_control(terminal::TerminalControl::Resize(Size::new(12, 2)));
 
         let screen = pane.terminal.parser.screen();

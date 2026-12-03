@@ -10,7 +10,7 @@ use super::super::{
 
 impl DisplaySnapshot<'_> {
     pub(in crate::server) fn compose(&self, clear: bool, effect: Option<&[u8]>) -> DisplayFrame {
-        let Self { session, window, client, options, message, history_limit, .. } = *self;
+        let Self { session, window, client, options, message, .. } = *self;
         let mut status_output = Vec::new();
         let active = window.active();
         let copy = client.and(active.and_then(|pane| pane.copy_mode.as_ref()));
@@ -59,10 +59,10 @@ impl DisplaySnapshot<'_> {
         let mut cursor = DisplayCursor::Hidden;
         for pane in &window.panes {
             let content_rect =
-                pane_content_rect(pane, &window.options, options, history_limit);
+                pane_content_rect(pane, &window.options, options);
             if let Some(mode) = &pane.copy_mode {
                 let parser = pane.copy_source.as_ref().map_or(&pane.terminal.parser, |source| {
-                    &source.parser.as_ref().expect("prepared copy source").parser
+                    &source.parser
                 });
                 let (cursor_row, cursor_col) = mode.cursor_viewport(parser);
                 let hide_position = mode.hide_position;
@@ -230,7 +230,6 @@ impl DisplaySnapshot<'_> {
                 pane,
                 &window.options,
                 options,
-                history_limit,
             );
         }
         render_layout_separators(&mut output, window);
@@ -372,9 +371,8 @@ fn render_pane_scrollbar(
     pane: &Pane,
     window_options: &HashMap<String, String>,
     global: &HashMap<String, String>,
-    history_limit: usize,
 ) {
-    let Some(layout) = pane_scrollbar_layout(pane, window_options, global, history_limit) else {
+    let Some(layout) = pane_scrollbar_layout(pane, window_options, global) else {
         return;
     };
     let style = effective_pane_option(pane, window_options, global, "pane-scrollbars-style")
