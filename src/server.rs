@@ -19989,6 +19989,7 @@ bind -r Right next-window
         let capture = String::from_utf8(row.text).expect("capture contains UTF-8");
         assert!(capture.contains("\x1b[31m"), "{capture:?}");
         assert!(capture.contains("\x1b]8;id=history;https://example.test"), "{capture:?}");
+        assert!(capture.contains("A\tBCDE"), "{capture:?}");
         assert_eq!(screen.retained_row_text(1).as_deref(), Some("Z"));
     }
 

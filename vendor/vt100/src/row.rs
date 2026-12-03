@@ -61,6 +61,10 @@ impl Row {
         self.links.as_ref().map_or(&[], |links| &links.cells)
     }
 
+    pub fn tabs(&self) -> &[(u16, u16)] {
+        self.links.as_ref().map_or(&[], |meta| &meta.tabs)
+    }
+
     pub fn hyperlink(&self, col: u16) -> Option<&Arc<String>> {
         let links = self.links();
         let index = links.binary_search_by_key(&col, |&(col, _)| col).ok()?;
@@ -350,11 +354,11 @@ impl Row {
     }
 
     pub fn write_copy_contents(&self, contents: &mut String, width: u16) {
-        let Some(meta) = &self.links else {
+        let mut tabs = self.tabs().iter().peekable();
+        if tabs.peek().is_none() {
             self.write_contents(contents, 0, width, false);
             return;
-        };
-        let mut tabs = meta.tabs.iter().peekable();
+        }
         let mut next_column = 0;
         for (column, cell) in (0..width).zip(&self.cells) {
             if column < next_column || cell.is_wide_continuation() {

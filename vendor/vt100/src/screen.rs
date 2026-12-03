@@ -726,6 +726,7 @@ impl Screen {
             cells: row.as_cells(),
             hyperlinks: row.links(),
             wrapped: row.wrapped(),
+            tabs: row.tabs(),
         })
     }
 

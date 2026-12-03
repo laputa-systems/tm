@@ -75,10 +75,23 @@ pub(crate) fn capture_row(
     };
     let mut text = Vec::new();
     let mut links = row.hyperlinks.iter().peekable();
+    let mut tabs = (format.escape && !row.hyperlinks.is_empty())
+        .then(|| row.tab_spans())
+        .into_iter()
+        .flatten()
+        .peekable();
+    let mut next_column = 0;
     let mut active_link = None;
     for column in 0..end {
         let cell = cells.get(column);
-        if cell.is_some_and(Cell::is_wide_continuation) {
+        if column < next_column || cell.is_some_and(Cell::is_wide_continuation) {
+            continue;
+        }
+        if let Some((_, stop)) = tabs.next_if(|(start, _)| usize::from(*start) == column)
+            && usize::from(stop) <= end
+        {
+            text.push(b'\t');
+            next_column = usize::from(stop);
             continue;
         }
         if format.escape {
