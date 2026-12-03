@@ -3232,6 +3232,17 @@ mod display {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn display_message_percent_directives_match_the_reference() {
+        let pair = Pair::new("display_percent_parity");
+        pair.start("S");
+        for format in ["%5%", "%-%", "%E%", "%5", "%", "%05%", "%5%%", "%5%%%", "%%5%"] {
+            let arguments = ["display-message", "-p", format];
+            assert_eq!(pair.tm.ok(&arguments), pair.reference.ok(&arguments), "{format:?}");
+        }
+    }
+
     #[test]
     fn display_display_message_default_template_matches_the_reference() {
         let pair = Pair::new("displaydefault");
