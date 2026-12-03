@@ -22,11 +22,20 @@ impl Parser {
     #[cfg(feature = "std")]
     #[must_use]
     pub fn encode_checkpoint(&self) -> Option<alloc::vec::Vec<u8>> {
-        let mut output = crate::checkpoint::Encoder::default();
+        let mut bytes = alloc::vec::Vec::new();
+        self.write_checkpoint(&mut |part| {
+            bytes.extend_from_slice(part);
+            Some(())
+        })?;
+        Some(bytes)
+    }
+
+    /// Writes the checkpoint to a sink, stopping at its first refusal.
+    #[cfg(feature = "std")]
+    pub fn write_checkpoint(&self, sink: &mut dyn FnMut(&[u8]) -> Option<()>) -> Option<()> {
+        let mut output = crate::checkpoint::Encoder::new(sink);
         self.screen().encode_checkpoint(&mut output)?;
-        let mut bytes = output.finish();
-        self.parser.encode_continuation(&mut bytes).then_some(())?;
-        (bytes.len() <= crate::checkpoint::MAX_BYTES).then_some(bytes)
+        self.parser.write_continuation(&mut |part| output.write(part))
     }
 
     /// Restores a bounded checkpoint for this exact engine schema, without callbacks.

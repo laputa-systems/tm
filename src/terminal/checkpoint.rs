@@ -40,10 +40,24 @@ pub(crate) struct CheckpointCut {
 #[cfg_attr(not(test), expect(dead_code, reason = "TS5 uses the wire codec; TS4 uses in-memory checkpoints"))]
 impl TerminalCheckpointV1 {
     pub(crate) fn encode(&self) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.write(&mut |part| {
+            bytes.extend_from_slice(part);
+            Some(())
+        })?;
+        Some(bytes)
+    }
+
+    pub(crate) fn write(&self, sink: &mut dyn FnMut(&[u8]) -> Option<()>) -> Option<()> {
         let terminal = &self.terminal;
         let screen = terminal.parser.screen();
         let state = &terminal.output_state;
-        let mut bytes = IDENTITY.to_vec();
+        let mut remaining = MAX_BYTES;
+        let mut write = |part: &[u8]| {
+            remaining = remaining.checked_sub(part.len())?;
+            sink(part)
+        };
+        write(IDENTITY)?;
         for value in [
             self.cut.incarnation,
             self.cut.sequence,
@@ -52,25 +66,20 @@ impl TerminalCheckpointV1 {
             u64::try_from(terminal.history_floor).ok()?,
             u64::try_from(screen.scrollback_len()).ok()?,
         ] {
-            bytes.extend_from_slice(&value.to_le_bytes());
+            write(&value.to_le_bytes())?;
         }
-        bytes.extend_from_slice(&screen.size().0.get().to_le_bytes());
-        bytes.extend_from_slice(&screen.size().1.get().to_le_bytes());
+        write(&screen.size().0.get().to_le_bytes())?;
+        write(&screen.size().1.get().to_le_bytes())?;
         let flags = u8::from(state.wrap)
             | u8::from(state.focus_events) << 1
             | u8::from(state.extended_keys) << 2;
-        bytes.push(flags);
-        bytes.extend_from_slice(&u32::try_from(state.pending.len()).ok()?.to_le_bytes());
-        bytes.extend_from_slice(&state.pending);
+        write(&[flags])?;
+        write(&u32::try_from(state.pending.len()).ok()?.to_le_bytes())?;
+        write(&state.pending)?;
         let last = state.last_printed.as_deref().unwrap_or_default();
-        bytes.push(u8::try_from(last.len()).ok()?);
-        bytes.extend_from_slice(last);
-        let engine = terminal.parser.encode_checkpoint()?;
-        if engine.len() > MAX_BYTES.checked_sub(bytes.len())? {
-            return None;
-        }
-        bytes.extend(engine);
-        Some(bytes)
+        write(&[u8::try_from(last.len()).ok()?])?;
+        write(last)?;
+        terminal.parser.write_checkpoint(&mut write)
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
@@ -155,6 +164,30 @@ mod tests {
         let output = &mut terminal.output_state;
         let metadata = output.take_metadata();
         (output.take_audible_bell(), output.take_query_replies(), metadata.title, metadata.path)
+    }
+
+    #[test]
+    fn snapshot_encoding_stops_at_first_rejected_fragment() {
+        let mut terminal = PaneTerminal::new(Size::new(120, 40), 10_000);
+        for _ in 0..10_040 {
+            terminal.feed(b"The bounded snapshot includes history without allocating encoded rows.\r\n");
+        }
+        let checkpoint = TerminalCheckpointV1::after_effects(&terminal);
+        let mut count = 0;
+        assert!(checkpoint.write(&mut |fragment| {
+            assert!(count < 16 * 1024);
+            count += fragment.len();
+            (count < 16 * 1024).then_some(())
+        }).is_none());
+        assert!(count >= 16 * 1024);
+        let mut encoded = Vec::new();
+        assert!(checkpoint.write(&mut |fragment| {
+            encoded.extend_from_slice(fragment);
+            Some(())
+        }).is_some());
+        let restored = TerminalCheckpointV1::decode(&encoded).unwrap().into_terminal();
+        assert_eq!(restored.parser.screen().scrollback_len(), 10_000);
+        assert_eq!(restored.parser.screen().contents(), terminal.parser.screen().contents());
     }
 
     #[test]

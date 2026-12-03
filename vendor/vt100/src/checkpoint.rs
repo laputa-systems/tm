@@ -1,27 +1,25 @@
-use alloc::vec::Vec;
-
 use crate::{attrs::Attrs, Color};
 
 pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CELLS: usize = 3 * 1024 * 1024;
 
-#[derive(Default)]
-pub(crate) struct Encoder {
-    bytes: Vec<u8>,
+pub(crate) struct Encoder<'a> {
+    sink: &'a mut dyn FnMut(&[u8]) -> Option<()>,
+    bytes: usize,
     cells: usize,
 }
 
-impl Encoder {
-    pub(crate) fn finish(self) -> Vec<u8> {
-        self.bytes
+impl<'a> Encoder<'a> {
+    pub(crate) fn new(sink: &'a mut dyn FnMut(&[u8]) -> Option<()>) -> Self {
+        Self { sink, bytes: 0, cells: 0 }
     }
 
     pub(crate) fn write(&mut self, bytes: &[u8]) -> Option<()> {
-        if bytes.len() > MAX_BYTES - self.bytes.len() {
+        if bytes.len() > MAX_BYTES - self.bytes {
             return None;
         }
-        self.bytes.extend_from_slice(bytes);
-        Some(())
+        self.bytes += bytes.len();
+        (self.sink)(bytes)
     }
 
     pub(crate) fn byte(&mut self, byte: u8) -> Option<()> {

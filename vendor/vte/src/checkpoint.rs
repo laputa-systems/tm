@@ -6,30 +6,35 @@ impl<const N: usize> Parser<N> {
     /// Encodes continuation fields for the pinned vte 0.15 checkpoint schema.
     /// Returns false without writing if the OSC payload exceeds its bound.
     pub fn encode_continuation(&self, out: &mut Vec<u8>) -> bool {
+        self.write_continuation(&mut |bytes| {
+            out.extend_from_slice(bytes);
+            Some(())
+        }).is_some()
+    }
+
+    /// Writes continuation fields without allocating an encoded copy.
+    pub fn write_continuation(&self, write: &mut dyn FnMut(&[u8]) -> Option<()>) -> Option<()> {
         if self.osc_raw.len() > MAX_OSC_BYTES {
-            return false;
+            return None;
         }
-        out.extend_from_slice(&[self.state as u8, u8::from(self.ignoring)]);
-        out.push(self.intermediate_idx as u8);
-        out.extend_from_slice(&self.intermediates[..self.intermediate_idx]);
-        out.extend_from_slice(&self.param.to_le_bytes());
-        out.push(self.params.len() as u8);
-        out.push(self.params.open_subparams());
+        write(&[self.state as u8, u8::from(self.ignoring), self.intermediate_idx as u8])?;
+        write(&self.intermediates[..self.intermediate_idx])?;
+        write(&self.param.to_le_bytes())?;
+        write(&[self.params.len() as u8, self.params.open_subparams()])?;
         for group in &self.params {
-            out.push(group.len() as u8);
+            write(&[group.len() as u8])?;
             for &param in group {
-                out.extend_from_slice(&param.to_le_bytes());
+                write(&param.to_le_bytes())?;
             }
         }
-        out.extend_from_slice(&(self.osc_raw.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.osc_raw);
-        out.push(self.osc_num_params as u8);
+        write(&(self.osc_raw.len() as u32).to_le_bytes())?;
+        write(&self.osc_raw)?;
+        write(&[self.osc_num_params as u8])?;
         for &(_, end) in &self.osc_params[..self.osc_num_params] {
-            out.extend_from_slice(&(end as u32).to_le_bytes());
+            write(&(end as u32).to_le_bytes())?;
         }
-        out.push(self.partial_utf8_len as u8);
-        out.extend_from_slice(&self.partial_utf8[..self.partial_utf8_len]);
-        true
+        write(&[self.partial_utf8_len as u8])?;
+        write(&self.partial_utf8[..self.partial_utf8_len])
     }
 
     /// Decodes a continuation, consuming its fields only on success.
