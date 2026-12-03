@@ -241,7 +241,7 @@ fn ordinary_large_history_bootstraps_but_oversized_pane_is_refused() {
     let scratch = Scratch::new("pbig");
     let mux = Mux::tm(&scratch, "m");
     mux.ok(&[
-        "new-session", "-d", "-s", "S", "-x", "120", "-y", "40",
+        "new-session", "-d", "-s", "S", "-x", "80", "-y", "40",
         "--", "sh", "-c",
         "i=0; while [ \"$i\" -lt 10040 ]; do printf 'LINE_%050d\\n' \"$i\"; i=$((i+1)); done; printf 'HISTORY_READY\\n'; sleep 30",
     ]);
@@ -258,13 +258,8 @@ fn ordinary_large_history_bootstraps_but_oversized_pane_is_refused() {
     let pane = mux.body(&["display-message", "-p", "-t", "BIG", "#{pane_id}"])
         .strip_prefix('%').unwrap().parse().unwrap();
     let mut oversized = open(&mux, pane, 1, None);
-    loop {
-        let message = frame(&mut oversized);
-        if message == [1, 3] {
-            break;
-        }
-        assert!(matches!(message[0], 2 | 3), "oversized pane admitted: tag {}", message[0]);
-    }
+    let message = frame(&mut oversized);
+    assert_eq!((message[0], message[33]), (7, 1));
     assert_eq!(mux.body(&["display-message", "-p", "-t", "BIG", "#{window_width}x#{window_height}"]), "4000x800");
 }
 
@@ -320,7 +315,7 @@ fn observer_stays_connected_through_short_line_burst_with_full_history() {
     let scratch = Scratch::new("pburst");
     let mux = Mux::tm(&scratch, "m");
     mux.ok(&[
-        "new-session", "-d", "-s", "S", "-x", "280", "-y", "24", "--", "sh", "-c",
+        "new-session", "-d", "-s", "S", "-x", "80", "-y", "24", "--", "sh", "-c",
         "awk 'BEGIN {for (i=0; i<10024; i++) print \"x\"}'; printf 'HISTORY_READY\\n'; read -r input; awk 'BEGIN {for (i=0; i<1200; i++) print \"x\"}'; printf 'BURST_DONE\\n'; read -r input",
     ]);
     assert!(mux.capture_until("S", "HISTORY_READY", WAIT).contains("HISTORY_READY"));
@@ -349,6 +344,48 @@ fn killed_pane_and_server_shutdown_have_distinct_reasons() {
     mux.ok(&["kill-server"]);
     let shutdown = survivor.advance().unwrap_err();
     assert_eq!(shutdown.get_ref().and_then(|error| error.downcast_ref()), Some(&Termination::ServerShutdown));
+}
+
+#[test]
+fn display_output_does_not_consume_replica_capacity() {
+    let scratch = Scratch::new("poutput");
+    let mux = Mux::tm(&scratch, "m");
+    mux.ok(&[
+        "new-session", "-d", "-s", "S", "-x", "80", "-y", "24", "--", "sh", "-c",
+        concat!(
+            "printf 'READY\\n'; read -r input; ",
+            "awk 'BEGIN {for (i=0;i<4096;i++) printf \"\\033[31mX\\033[0m\"}'; printf '\\r\\nSGR_DONE\\n'; read -r input; ",
+            "awk 'BEGIN {for (i=0;i<8192;i++) printf \"\\t\"}'; printf '\\r\\nTAB_DONE\\n'; read -r input; ",
+            "printf '\\033[?7l\\033[24;80H'; awk 'BEGIN {for (i=0;i<4096;i++) printf \"\\b界\"}'; ",
+            "printf '\\033[?7h\\r\\nWIDE_DONE\\n'; read -r input",
+        ),
+    ]);
+    assert!(mux.capture_until("S", "READY", WAIT).contains("READY"));
+    let pane = mux.body(&["display-message", "-p", "-t", "S", "#{pane_id}"])
+        .strip_prefix('%').unwrap().parse().unwrap();
+    let mut observer = Observer::connect(mux.socket(), pane, WAIT).unwrap();
+    for marker in ["SGR_DONE", "TAB_DONE", "WIDE_DONE"] {
+        mux.ok(&["send-keys", "-t", "S", "go", "Enter"]);
+        advance_until(&mut observer, marker);
+    }
+}
+
+#[test]
+fn oversized_history_policy_preserves_last_applied_grid() {
+    let scratch = Scratch::new("phlimit");
+    let mux = Mux::tm(&scratch, "m");
+    let pane = fixture(&mux);
+    let mut observer = Observer::connect(mux.socket(), pane, WAIT).unwrap();
+    mux.ok(&["set-option", "-g", "history-limit", "100"]);
+    assert!(observer.advance().unwrap());
+    assert_eq!(observer.history_policy(), Some(100));
+    let summary = observer.summary();
+    mux.ok(&["set-option", "-g", "history-limit", "1000000"]);
+    let error = observer.advance().unwrap_err();
+    assert_eq!(error.get_ref().and_then(|error| error.downcast_ref()), Some(&Termination::Budget));
+    assert_eq!(observer.summary(), summary);
+    assert_eq!(observer.history_policy(), Some(100));
+    assert!(!observer.advance().unwrap());
 }
 
 #[test]

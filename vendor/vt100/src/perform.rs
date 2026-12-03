@@ -199,7 +199,7 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
                 self.callbacks.set_window_title(&mut self.screen, s);
             }
             [b"8", parameters, uri, rest @ ..] => {
-                self.screen.hyperlink = hyperlink_payload(parameters, uri, rest);
+                self.screen.set_hyperlink(hyperlink_payload(parameters, uri, rest));
             }
             [b"52", ty, data] => {
                 match (

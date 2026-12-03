@@ -2,13 +2,12 @@ use crate::pane_stream::{Event, Refusal};
 pub use crate::pane_stream::Termination;
 use crate::protocol::observation::{self, BACKEND, Cursor, Message, Observe};
 use crate::protocol::{PROTOCOL_VERSION, Request, encode_request, read_version, write_version};
-use crate::terminal::{MAX_CHECKPOINT_BYTES, PaneTerminal, TerminalCheckpointV1, TerminalControl};
+use crate::terminal::{MAX_CHECKPOINT_BYTES, PaneTerminal, REPLICA_BUDGET, TerminalCheckpointV1, TerminalControl};
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-const BUDGET: usize = 64 * 1024 * 1024;
 const WIRE_ALLOWANCE: usize = 1024 * 1024;
 const SUMMARY_LIMIT: usize = 64 * 1024;
 
@@ -38,6 +37,7 @@ pub struct Observer {
     pane: u64,
     terminal: PaneTerminal,
     history_policy: Option<usize>,
+    capacity_geometry: (u16, u16, usize),
     viewport: usize,
     selection: Option<(Point, Point)>,
     ended: bool,
@@ -76,16 +76,25 @@ impl Observer {
                 _ => return Err(invalid("invalid checkpoint chunk or fence")),
             }
         }
-        let limit = BUDGET.saturating_sub(encoded.capacity() + WIRE_ALLOWANCE);
+        let limit = REPLICA_BUDGET.saturating_sub(encoded.capacity() + WIRE_ALLOWANCE);
         let checkpoint = TerminalCheckpointV1::decode_bounded(&encoded, limit)
             .filter(|checkpoint| checkpoint.cut() == cursor.cut)
             .ok_or_else(|| invalid("invalid or oversized checkpoint"))?;
+        drop(encoded);
+        let mut terminal = checkpoint.into_terminal();
+        let capacity_geometry = terminal.replica_geometry();
+        if PaneTerminal::replica_capacity(capacity_geometry.0, capacity_geometry.1, capacity_geometry.2).is_none() {
+            let _ = observation::write(&mut socket, Message::Terminated(cursor.cut, Termination::Budget));
+            return Err(io::Error::other(Termination::Budget));
+        }
+        terminal.parser.bound_replica_metadata();
         Ok(Self {
             socket,
             cursor,
             pane,
-            terminal: checkpoint.into_terminal(),
+            terminal,
             history_policy: None,
+            capacity_geometry,
             viewport: 0,
             selection: None,
             ended: false,
@@ -147,9 +156,22 @@ impl Observer {
         {
             return Err(invalid("observation sequence or fence mismatch"));
         }
-        if self.terminal.replica_mutation_peak(&event, BUDGET - WIRE_ALLOWANCE).is_none() {
-            let _ = observation::write(&mut self.socket, Message::Terminated(self.cursor.cut, Termination::Budget));
-            return Err(io::Error::other(Termination::Budget));
+        let (cols, rows, history) = self.capacity_geometry;
+        let proposed = match event {
+            Event::Control(TerminalControl::Resize(size)) => Some((
+                cols.max(size.cols()), rows.max(size.rows()), history.max(self.history_policy.unwrap_or(0)),
+            )),
+            Event::HistoryPolicy(limit) => Some((cols, rows, history.max(limit))),
+            _ => None,
+        };
+        if let Some((cols, rows, history)) = proposed {
+            if PaneTerminal::replica_capacity(cols, rows, history).is_none() {
+                let _ = observation::write(&mut self.socket, Message::Terminated(before, Termination::Budget));
+                return Err(io::Error::other(Termination::Budget));
+            }
+            if resize {
+                self.capacity_geometry = (cols, rows, self.capacity_geometry.2);
+            }
         }
         match event {
             Event::Output(bytes) => self.terminal.feed_replica(&bytes),
@@ -257,6 +279,7 @@ mod tests {
             pane: 0,
             terminal,
             history_policy: None,
+            capacity_geometry: (4, 2, 0),
             viewport: 0,
             selection: None,
             ended: false,

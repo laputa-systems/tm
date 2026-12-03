@@ -1,6 +1,7 @@
 use super::{SharedState, ShutdownGate};
 use crate::pane_stream::{Admission, Event, Refusal, Termination};
 use crate::protocol::observation::{self, Cursor, Message, Observe};
+use crate::terminal::PaneTerminal;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -21,6 +22,7 @@ fn deliver(stream: &mut UnixStream, shared: &SharedState, gate: &ShutdownGate, r
     let (mut wake_reader, wake_writer) = UnixStream::pair()?;
     wake_reader.set_nonblocking(true)?;
     wake_writer.set_nonblocking(true)?;
+    let mut budget_cut = None;
     let admitted = (|| {
         if request.backend != observation::BACKEND {
             return Err(Refusal::UnsupportedBackend);
@@ -52,6 +54,16 @@ fn deliver(stream: &mut UnixStream, shared: &SharedState, gate: &ShutdownGate, r
                 .ok_or(Refusal::Ended)??;
             Ok((subscription, None, cursor))
         } else {
+            if let Some(pane) = state.find_pane(request.pane)
+                && !pane.dead && !pane.pty.is_shared()
+                && (pane.copy_mode.is_none() || pane.copy_source.is_some())
+            {
+                let (cols, rows, history) = pane.terminal.replica_geometry();
+                if PaneTerminal::replica_capacity(cols, rows, history).is_none() {
+                    budget_cut = pane.pty.with_stream(|sequencer| sequencer.cut());
+                    return Err(Refusal::Budget);
+                }
+            }
             let (subscription, snapshot) = state.observe_snapshot(request.pane)?;
             let cursor = Cursor { daemon, backend: request.backend, cut: snapshot.cut() };
             Ok((subscription, Some(snapshot), cursor))
@@ -62,6 +74,7 @@ fn deliver(stream: &mut UnixStream, shared: &SharedState, gate: &ShutdownGate, r
         Err(Refusal::Lagged) if let Some(cursor) = request.resume => {
             return stop(stream, cursor.cut, Refusal::Lagged);
         }
+        Err(Refusal::Budget) if let Some(cut) = budget_cut => return stop(stream, cut, Refusal::Budget),
         Err(error) => return observation::write(stream, Message::Error(error)),
     };
     let _wire = match subscription.reserve_wire() {
@@ -209,7 +222,6 @@ mod tests {
     use super::*;
     use crate::model::Size;
     use crate::pane_stream::Sequencer;
-    use crate::terminal::PaneTerminal;
 
     #[test]
     fn shutdown_delivers_queued_output_and_drained_end() {

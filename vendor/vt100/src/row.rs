@@ -7,10 +7,14 @@ struct Links {
     tabs: Vec<(u16, u16)>,
 }
 
+pub(crate) const REPLICA_LINKS_PER_ROW: usize = 8;
+pub(crate) const REPLICA_TABS_PER_ROW: usize = 16;
+
 #[derive(Clone, Debug)]
 pub struct Row {
     cells: Arc<[crate::Cell]>,
     wrapped: bool,
+    replica: bool,
     links: Option<Box<Links>>,
 }
 
@@ -23,9 +27,13 @@ impl Row {
     const TAB_BYTES: usize = 4 * core::mem::size_of::<(u16, u16)>();
 
     #[cfg(feature = "std")]
-    pub(crate) fn max_backing_bytes(cols: usize) -> Option<usize> {
-        let cell = core::mem::size_of::<crate::Cell>() + Self::LINK_BYTES + Self::TAB_BYTES;
-        Self::BACKING_OVERHEAD.checked_add(cols.checked_mul(cell)?)
+    pub(crate) fn replica_row_bytes(cols: usize) -> Option<usize> {
+        cols.checked_mul(core::mem::size_of::<crate::Cell>())?.checked_add(
+            2 * core::mem::size_of::<Self>() + 2 * core::mem::size_of::<usize>()
+                + core::mem::size_of::<Links>()
+                + REPLICA_LINKS_PER_ROW * core::mem::size_of::<(u16, Arc<String>)>()
+                + REPLICA_TABS_PER_ROW * core::mem::size_of::<(u16, u16)>(),
+        )
     }
 
     #[cfg(feature = "std")]
@@ -130,22 +138,42 @@ impl Row {
         }
         let links = (!links.cells.is_empty() || !links.tabs.is_empty()).then(|| Box::new(links));
         input.require_scratch(temporary)?;
-        Some(Self { cells: cells.into(), wrapped, links })
+        Some(Self { cells: cells.into(), wrapped, replica: false, links })
     }
 
     pub fn new(cols: u16) -> Self {
         Self {
             cells: core::iter::repeat_n(crate::Cell::new(), usize::from(cols)).collect(),
             wrapped: false,
+            replica: false,
             links: None,
         }
+    }
+
+    pub(crate) fn bound_metadata(&mut self, mut intern: impl FnMut(Arc<String>) -> Option<Arc<String>>) {
+        self.replica = true;
+        if let Some(meta) = &mut self.links {
+            meta.cells.truncate(REPLICA_LINKS_PER_ROW);
+            meta.cells.retain_mut(|(_, link)| {
+                if let Some(shared) = intern(Arc::clone(link)) {
+                    *link = shared;
+                    true
+                } else {
+                    false
+                }
+            });
+            meta.cells.shrink_to_fit();
+            meta.tabs.truncate(REPLICA_TABS_PER_ROW);
+            meta.tabs.shrink_to_fit();
+        }
+        self.trim_metadata();
     }
 
     fn cells_mut(&mut self) -> &mut [crate::Cell] {
         Arc::make_mut(&mut self.cells)
     }
 
-    fn cols(&self) -> u16 {
+    pub(crate) fn cols(&self) -> u16 {
         self.cells
             .len()
             .try_into()
@@ -200,9 +228,14 @@ impl Row {
         let links = &mut self.links.get_or_insert_with(Box::default).cells;
         match (links.binary_search_by_key(&col, |&(col, _)| col), hyperlink) {
             (Ok(index), Some(hyperlink)) => links[index].1 = hyperlink,
-            (Err(index), Some(hyperlink)) => links.insert(index, (col, hyperlink)),
+            (Err(index), Some(hyperlink)) if !self.replica || links.len() < REPLICA_LINKS_PER_ROW => {
+                if self.replica && links.len() == links.capacity() {
+                    links.reserve_exact(REPLICA_LINKS_PER_ROW - links.len());
+                }
+                links.insert(index, (col, hyperlink));
+            }
             (Ok(index), None) => { links.remove(index); }
-            (Err(_), None) => {}
+            (Err(_), _) => {}
         }
         self.trim_metadata();
     }
@@ -221,6 +254,14 @@ impl Row {
         }
         let tabs = &mut self.links.get_or_insert_with(Box::default).tabs;
         tabs.retain(|&(left, right)| right <= start || left >= end);
+        if self.replica {
+            if tabs.len() == REPLICA_TABS_PER_ROW {
+                return;
+            }
+            if tabs.len() == tabs.capacity() {
+                tabs.reserve_exact(REPLICA_TABS_PER_ROW - tabs.len());
+            }
+        }
         let at = tabs.partition_point(|&(left, _)| left < start);
         tabs.insert(at, (start, end));
     }

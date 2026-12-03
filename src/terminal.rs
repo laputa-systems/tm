@@ -14,6 +14,7 @@ pub(crate) use checkpoint::CheckpointCut;
 pub(crate) use checkpoint::MAX_BYTES as MAX_CHECKPOINT_BYTES;
 
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
+pub(crate) const REPLICA_BUDGET: usize = 64 * 1024 * 1024;
 const MAX_CONTROL_SEQUENCE_BYTES: usize = 4096;
 
 pub(crate) struct PaneTerminal {
@@ -58,41 +59,15 @@ impl PaneTerminal {
         self.output_state.process_with_effects(&mut self.parser, bytes, false);
     }
 
-    pub(crate) fn replica_mutation_peak(&self, event: &crate::pane_stream::Event, limit: usize) -> Option<usize> {
-        use crate::pane_stream::Event;
+    pub(crate) fn replica_capacity(cols: u16, rows: u16, history: usize) -> Option<usize> {
+        const SCRATCH: usize = 6 * 1024 * 1024;
+        Parser::replica_capacity(usize::from(cols), usize::from(rows), history, SCRATCH, REPLICA_BUDGET)
+    }
 
+    pub(crate) fn replica_geometry(&self) -> (u16, u16, usize) {
         let screen = self.parser.screen();
-        let (rows, cols) = screen.size();
-        let (rows, cols) = (usize::from(rows.get()), usize::from(cols.get()));
-        let pending = &self.output_state.pending;
-        let fixed = std::mem::size_of::<Self>().checked_add(pending.capacity())?.checked_add(4096)?;
-        let (cols, growth, history, scratch) = match event {
-            Event::Control(TerminalControl::Resize(size)) => {
-                let width = cols.max(usize::from(size.cols()));
-                let height = rows.max(usize::from(size.rows()));
-                let shrink = rows.saturating_sub(usize::from(size.rows()));
-                let scratch = if shrink != 0 {
-                    fixed.checked_add(rows.checked_mul(cols.checked_mul(64)?.checked_add(64)?)?)?
-                } else {
-                    fixed
-                };
-                (width, height.checked_mul(4)?.checked_add(2)?, shrink, scratch)
-            }
-            Event::Control(TerminalControl::Reset) => (cols, rows.checked_add(1)?, 0, fixed),
-            Event::Output(bytes) => {
-                let input = pending.len().checked_add(bytes.len())?;
-                let scrolled = replica_output_scroll_bound(pending, bytes, rows, cols);
-                let history = scrolled.min(screen.primary_scrollback_capacity());
-                let growth = rows.checked_mul(2)?.checked_add(history)?.checked_add(2)?;
-                let scratch = fixed.checked_add(input.checked_mul(16)?)?
-                    .checked_add(cols.checked_add(16)?.checked_mul(rows)?.checked_mul(2)?)?;
-                (cols, growth, history, scratch)
-            }
-            Event::Control(TerminalControl::ClearHistory) | Event::HistoryPolicy(_) | Event::End { .. } => {
-                (cols, 0, 0, fixed)
-            }
-        };
-        self.parser.mutation_peak_bytes(cols, growth, history, scratch, limit)
+        let (rows, _) = screen.size();
+        (screen.retained_width(), rows.get(), screen.primary_scrollback_capacity())
     }
 
     pub(crate) fn apply_control(&mut self, control: TerminalControl) {
@@ -113,65 +88,6 @@ impl PaneTerminal {
             }
         }
     }
-}
-
-fn replica_output_scroll_bound(pending: &[u8], bytes: &[u8], rows: usize, cols: usize) -> usize {
-    let mut input = pending.iter().chain(bytes).copied();
-    let mut scrolls = 0usize;
-    let mut width = 0usize;
-    let mut wide = false;
-    while let Some(byte) = input.next() {
-        match byte {
-            0x1b => {
-                let mut tail = input.clone();
-                let next = tail.next();
-                if next == Some(b'[') && let Some((command, count)) = replica_csi(&mut tail) {
-                    input = tail;
-                    match command {
-                        b'm' | b'@' | b'J' | b'K' | b'L' | b'M' | b'P' | b'T' | b'X' | b's' | b't' => continue,
-                        b'A'..=b'H' | b'd' | b'f' | b'r' | b'`' | b'u' => scrolls += 1,
-                        b'b' => scrolls += 2,
-                        b'S' => scrolls += count.max(1).min(rows),
-                        _ => scrolls += rows + 2,
-                    }
-                } else if matches!(next, Some(b'D' | b'E' | b'M' | b'8' | b'c')) {
-                    scrolls += usize::from(next != Some(b'c'));
-                    input = tail;
-                } else if matches!(next, Some(b'7' | b'=' | b'>' | b'g')) {
-                    input = tail;
-                    continue;
-                } else {
-                    scrolls += rows + 2;
-                }
-            }
-            b'\t' | 0x0a..=0x0c => scrolls += 1,
-            b' '..=b'~' => width += 1,
-            0x80..=0xff => {
-                width += 1;
-                wide = true;
-            }
-            _ => {}
-        }
-    }
-    let min_wrap_width = cols.saturating_sub(usize::from(wide)).max(1);
-    scrolls + width / min_wrap_width + 1
-}
-
-fn replica_csi(input: &mut impl Iterator<Item = u8>) -> Option<(u8, usize)> {
-    let mut count = 0usize;
-    let mut first = true;
-    for byte in input {
-        match byte {
-            b'0'..=b'9' if first => {
-                count = count.saturating_mul(10).saturating_add(usize::from(byte - b'0'));
-            }
-            b'0'..=b'9' => {}
-            b';' | b':' => first = false,
-            0x40..=0x7e => return Some((byte, count)),
-            _ => return None,
-        }
-    }
-    None
 }
 
 /// State needed to replay PTY output while preserving terminal sequences that
@@ -974,58 +890,38 @@ impl Drop for RawTerminal {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn short_line_burst_fits_with_full_scrollback() {
-        use super::{PaneTerminal, Size, replica_output_scroll_bound};
-        use crate::pane_stream::Event;
-
-        let mut terminal = PaneTerminal::new(Size::new(120, 24), 10_000);
-        terminal.feed_replica(&b"x\r\n".repeat(10_024));
-        assert_eq!(terminal.parser.screen().scrollback_len(), 10_000);
-        let lines = 2_700;
-        let burst = b"x\r\n".repeat(lines);
-        assert!(terminal.replica_mutation_peak(&Event::Output(burst.clone().into()), 63 * 1024 * 1024).is_some(),
-            "a burst of short log lines must not exhaust the replica budget");
-        assert_eq!(replica_output_scroll_bound(&[], &burst, 24, 120), lines + lines / 120 + 1);
-    }
-
-    #[test]
-    fn sgr_heavy_replica_redraw_fits_budget() {
-        use super::{PaneTerminal, Size};
-        use crate::pane_stream::Event;
-
-        let mut terminal = PaneTerminal::new(Size::new(120, 40), 10_000);
-        terminal.feed_replica(b"history row with content\r\n".repeat(10_040).as_slice());
-        let mut redraw = b"\x1b[H".to_vec();
-        redraw.extend_from_slice(&b"\x1b[31mX\x1b[0m".repeat(1_600));
-        let peak = terminal.replica_mutation_peak(&Event::Output(redraw.clone().into()), 32 * 1024 * 1024);
-        assert!(peak.is_some(), "a color-only escape cannot grow the scrollback");
-        terminal.feed_replica(&redraw);
-        assert!(terminal.parser.screen().contents().starts_with("XXXX"));
-    }
-
-    #[test]
-    fn replica_resize_charges_peak_before_mutation() {
-        use super::{PaneTerminal, Size, TerminalControl};
-        use crate::pane_stream::Event;
-
-        let terminal = PaneTerminal::new(Size::new(40, 6), 10_000);
-        let resize = |cols, rows| Event::Control(TerminalControl::Resize(Size::new(cols, rows)));
-        let ceiling = 63 * 1024 * 1024;
-        let small = resize(120, 40);
-        let peak = terminal.replica_mutation_peak(&small, ceiling).unwrap();
-        assert_eq!(terminal.replica_mutation_peak(&small, peak), Some(peak));
-        assert_eq!(terminal.replica_mutation_peak(&small, peak - 1), None);
-        let huge = resize(4000, 800);
-        assert_eq!(terminal.replica_mutation_peak(&huge, ceiling), None);
-        assert!(terminal.replica_mutation_peak(&huge, usize::MAX).unwrap() >= 4000 * 800 * 32);
-        assert_eq!(terminal.parser.screen().size().0.get(), 6);
-        assert_eq!(terminal.parser.screen().size().1.get(), 40);
-    }
-
     use std::num::NonZeroU16;
 
     use super::*;
+
+    #[test]
+    fn random_replay_retained_heap_stays_below_replica_capacity() {
+        let (cols, rows) = (80, 24);
+        let history = (0..=20_000).take_while(|&history| PaneTerminal::replica_capacity(cols, rows, history).is_some()).last().unwrap();
+        let capacity = PaneTerminal::replica_capacity(cols, rows, history).unwrap();
+        assert!(capacity <= 64 * 1024 * 1024);
+        assert!(PaneTerminal::replica_capacity(cols, rows, history + 1).is_none());
+        let mut terminal = PaneTerminal::new(Size::new(cols, rows), history);
+        terminal.parser.bound_replica_metadata();
+        let chunks: &[&[u8]] = &[
+            b"x\r\n", b"x\r\n", b"x\r\n", b"\x1b[31m", b"\x08",
+            b"\t\t\t", "界".as_bytes(), "a\u{0301}\u{0302}".as_bytes(),
+            b"\x1b[2S", b"\x1b[?7l", b"\x1b[?7h",
+            b"\x1b]8;id=sample;https://example.invalid\x07z\x1b]8;;\x07",
+        ];
+        let mut seed = 917_u32;
+        for _ in 0..64 {
+            let mut bytes = Vec::new();
+            for _ in 0..1024 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                bytes.extend_from_slice(chunks[(seed >> 16) as usize % chunks.len()]);
+            }
+            terminal.feed_replica(&bytes);
+            let actual = TerminalCheckpointV1::retained_bytes(&terminal, capacity / 2).unwrap();
+            assert!(actual * 2 <= capacity);
+        }
+        assert_eq!(terminal.parser.screen().scrollback_len(), history);
+    }
 
     #[test]
     fn clear_history_in_alternate_screen_clears_primary_scrollback() {
