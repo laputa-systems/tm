@@ -1297,6 +1297,7 @@ struct PanePipe {
     sender: std::sync::mpsc::SyncSender<Vec<u8>>,
     open: Arc<AtomicBool>,
     helper: Arc<PipeHelper>,
+    writer: UnixStream,
 }
 
 impl PanePipe {
@@ -7277,18 +7278,29 @@ impl ServerState {
             return Ok(String::new());
         }
         let command = self.render_pane(session_index, window_index, pane_id, command)?;
-        let mut child = Command::new("/bin/sh")
-            .arg("-c")
+        let (writer, input) = UnixStream::pair().map_err(|error| format!("pipe-pane: {error}"))?;
+        let mut stdin = writer.try_clone().map_err(|error| format!("pipe-pane: {error}"))?;
+        let mut process = Command::new("/bin/sh");
+        // SAFETY: the child hook only changes its signal mask before exec.
+        unsafe {
+            process.pre_exec(|| {
+                let mut mask = std::mem::zeroed::<libc::sigset_t>();
+                libc::sigemptyset(&mut mask);
+                let result = libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
+                if result == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::from_raw_os_error(result))
+                }
+            });
+        }
+        let child = process.arg("-c")
             .arg(&command)
             .env_clear()
             .envs(self.command_environment(Some(session_index)))
-            .stdin(Stdio::piped())
+            .stdin(Stdio::from(OwnedFd::from(input)))
             .spawn()
             .map_err(|error| format!("pipe-pane: {error}"))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "pipe-pane could not open command stdin".to_owned())?;
         let pid = libc::pid_t::try_from(child.id())
             .map_err(|_| "pipe-pane: helper pid out of range".to_owned())?;
         let helper = Arc::new(PipeHelper {
@@ -7307,7 +7319,6 @@ impl ServerState {
         thread::Builder::new()
             .name(format!("tm-pipe-{pane_id}"))
             .spawn(move || {
-                let mut stdin = stdin;
                 while let Ok(bytes) = receiver.recv() {
                     if stdin.write_all(&bytes).is_err() {
                         break;
@@ -7318,7 +7329,7 @@ impl ServerState {
                 writer_helper.terminate();
             })
             .map_err(|error| format!("pipe-pane: {error}"))?;
-        self.pane_pipes.insert(pane_id, PanePipe { sender, open, helper });
+        self.pane_pipes.insert(pane_id, PanePipe { sender, open, helper, writer });
         Ok(String::new())
     }
 
@@ -12060,16 +12071,12 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
                 match reader.read(&mut buffer) {
                     Ok(0) => break true,
                     Ok(length) => {
-                        let mut pipe_payload = None;
+                        let mut closed_pipe = None;
                         if let Ok(mut state) = shared.lock() {
                             let mut updated = false;
                             let mut focus_changed = false;
                             let mut audible_bell = false;
                             let mut redraws_chrome = false;
-                            let pipe = state
-                                .pane_pipes
-                                .get(&pane_id)
-                                .map(|pipe| (pipe.sender.clone(), Arc::clone(&pipe.open), Arc::clone(&pipe.helper)));
                             let mut panes = state
                                 .sessions
                                 .iter_mut()
@@ -12159,9 +12166,10 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
                                 } else {
                                     state.mark_pane_output_dirty();
                                 }
-                                if let Some(pipe) = pipe {
-                                    pipe_payload =
-                                        Some((pipe, buffer[..length].to_vec()));
+                                if state.pane_pipes.get(&pane_id).is_some_and(|pipe| {
+                                    !pipe.is_open() || pipe.sender.try_send(buffer[..length].to_vec()).is_err()
+                                }) {
+                                    closed_pipe = state.pane_pipes.remove(&pane_id);
                                 }
                             }
                             if !updated {
@@ -12170,11 +12178,9 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
                         } else {
                             break false;
                         }
-                        if let Some(((pipe, open, helper), bytes)) = pipe_payload
-                            && pipe.try_send(bytes).is_err()
-                        {
-                            open.store(false, Ordering::Release);
-                            helper.terminate();
+                        if let Some(pipe) = closed_pipe {
+                            let _ = pipe.writer.shutdown(Shutdown::Write);
+                            pipe.helper.terminate();
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
