@@ -312,7 +312,10 @@ impl Grid {
 
         let history = self.scrollback_len();
         let cursor_row = history + usize::from(self.pos.row);
-        for index in floor.min(history)..history + usize::from(self.size.rows()) {
+        let live_rows = self.rows.iter().rposition(|row| {
+            row.wrapped() || !row.tabs().is_empty() || row.as_cells().iter().any(|cell| !cell.is_default())
+        }).map_or(1, |index| index + 1);
+        for index in floor.min(history)..history + live_rows {
             let Some(source) = self.retained_row(index) else { break };
             let source_cursor = (index == cursor_row).then_some(self.pos.col);
             let mut tabs = source.tabs().iter().peekable();
@@ -371,6 +374,9 @@ impl Grid {
                 row: row.saturating_sub(emitted - visible).min(height - 1) as u16,
                 col,
             };
+        } else {
+            grid.pos.row = (visible + usize::from(self.pos.row).saturating_sub(live_rows))
+                .min(height - 1) as u16;
         }
         if let Some(history) = &mut grid.scrollback {
             projected.iter_mut().for_each(Row::trim);
