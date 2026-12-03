@@ -395,7 +395,6 @@ pub(crate) struct CopyModeState {
     pub selection_active: bool,
     pub rectangle: bool,
     pub selection_mode: SelectionMode,
-    frozen_lines: Option<FrozenLineSelection>,
     pub mark: Option<CopyPosition>,
     pub scroll_offset: usize,
     pub exit_on_scroll: bool,
@@ -416,14 +415,6 @@ pub(crate) struct CopyModeState {
     prompt: Option<CopyPrompt>,
     pending_repeat: usize,
     mouse_anchor: Option<CopyPosition>,
-}
-
-#[derive(Debug)]
-struct FrozenLineSelection {
-    text: String,
-    start: CopyPosition,
-    end: CopyPosition,
-    endpoint_rows: (usize, usize),
 }
 
 #[derive(Debug, Default)]
@@ -469,7 +460,6 @@ impl CopyModeState {
             selection_active: false,
             rectangle: false,
             selection_mode: SelectionMode::Char,
-            frozen_lines: None,
             mark: None,
             scroll_offset,
             exit_on_scroll: options.exit_on_scroll,
@@ -506,7 +496,6 @@ impl CopyModeState {
     ) {
         self.set_mouse_cursor(parser, viewport_row, viewport_col);
         if begin_selection {
-            self.frozen_lines = None;
             self.anchor = self.mouse_anchor.take().or(Some(self.cursor));
             self.selection_active = true;
         } else if finish_selection {
@@ -516,7 +505,6 @@ impl CopyModeState {
             self.selection_active = true;
         }
         self.update_cursor_x(parser);
-        self.discard_obsolete_frozen_lines();
         self.sync_parser(parser);
     }
 
@@ -530,7 +518,6 @@ impl CopyModeState {
     ) {
         self.set_mouse_cursor(parser, viewport_row, viewport_col);
         self.anchor = None;
-        self.frozen_lines = None;
         self.selection_active = false;
         self.mouse_anchor = Some(self.cursor);
         self.update_cursor_x(parser);
@@ -602,7 +589,6 @@ impl CopyModeState {
                 self.selection_active = true;
             }
             CopyAction::SelectLine => {
-                self.frozen_lines = None;
                 self.selection_mode = SelectionMode::Line;
                 let start_row = self.cursor.row;
                 self.anchor = Some(CopyPosition {
@@ -856,10 +842,7 @@ impl CopyModeState {
             CopyAction::RectangleToggle => self.rectangle = !self.rectangle,
             CopyAction::RectangleOn => self.rectangle = true,
             CopyAction::RectangleOff => self.rectangle = false,
-            CopyAction::SelectionMode(mode) => {
-                self.frozen_lines = None;
-                self.selection_mode = mode;
-            }
+            CopyAction::SelectionMode(mode) => self.selection_mode = mode,
             CopyAction::TopLine => self.move_to_viewport_line(parser, 0),
             CopyAction::MiddleLine => {
                 let rows = usize::from(parser.screen().size().0.get());
@@ -1094,7 +1077,6 @@ impl CopyModeState {
             | CopyAction::NextSpace
             | CopyAction::NextSpaceEnd => self.move_word(parser, action, repeat),
         }
-        self.discard_obsolete_frozen_lines();
         self.update_cursor_x(parser);
         self.sync_parser(parser);
         if result.exit {
@@ -1195,20 +1177,6 @@ impl CopyModeState {
         origin: (usize, usize),
     ) {
         let mut previous = CopyLines::new(previous, self.history_floor);
-        self.discard_obsolete_frozen_lines();
-        if self.selection_mode == SelectionMode::Line
-            && self.frozen_lines.is_none()
-            && let Some((first, last)) = self.selection_endpoint_rows()
-        {
-            let end = CopyPosition { row: last, col: previous.line(last).chars().count() };
-            let text = Self::selected_lines(&mut previous, first, last);
-            self.frozen_lines = Some(FrozenLineSelection {
-                text,
-                start: CopyPosition { row: first, col: 0 },
-                end,
-                endpoint_rows: (first, last),
-            });
-        }
         let previous_starts = previous.logical_row_starts(previous_origin);
         let mut next = CopyLines::new(parser, history_floor);
         let next_starts = next.logical_row_starts(origin);
@@ -1235,22 +1203,15 @@ impl CopyModeState {
             };
             CopyPosition { row, col }
         };
-        self.anchor = self.anchor.map(&mut remap);
         self.mark = self.mark.map(&mut remap);
-        self.mouse_anchor = self.mouse_anchor.map(&mut remap);
         self.search_origin = self.search_origin.map(&mut remap);
-        if let Some(lines) = &mut self.frozen_lines {
-            lines.start = remap(lines.start);
-            lines.end = remap(lines.end);
-        }
         self.cursor = remap(self.cursor);
+        self.anchor = None;
+        self.mouse_anchor = None;
+        self.selection_active = false;
+        self.selection_mode = SelectionMode::Char;
         self.history_floor = history_floor;
         self.clamp_to_parser(parser);
-        if let Some(rows) = self.selection_endpoint_rows()
-            && let Some(lines) = &mut self.frozen_lines
-        {
-            lines.endpoint_rows = rows;
-        }
         self.keep_cursor_visible(parser);
         self.update_cursor_x(parser);
         self.sync_parser(parser);
@@ -1334,10 +1295,6 @@ impl CopyModeState {
     /// Rendering uses logical rows because the parser viewport can be moved
     /// independently of the selection endpoints.
     pub(crate) fn cell_selected(&self, row: usize, col: usize) -> bool {
-        if let Some(lines) = self.frozen_line_selection() {
-            let point = (row, col);
-            return (lines.start.row, lines.start.col) <= point && point < (lines.end.row, lines.end.col);
-        }
         let Some(anchor) = self.anchor else {
             return false;
         };
@@ -2343,35 +2300,6 @@ impl CopyModeState {
         self.keep_cursor_visible(parser);
     }
 
-    fn selection_endpoint_rows(&self) -> Option<(usize, usize)> {
-        let anchor = self.anchor?;
-        Some((anchor.row.min(self.cursor.row), anchor.row.max(self.cursor.row)))
-    }
-
-    fn frozen_line_selection(&self) -> Option<&FrozenLineSelection> {
-        self.frozen_lines.as_ref().filter(|lines| {
-            self.selection_mode == SelectionMode::Line
-                && self.selection_endpoint_rows() == Some(lines.endpoint_rows)
-        })
-    }
-
-    fn discard_obsolete_frozen_lines(&mut self) {
-        if self.frozen_line_selection().is_none() {
-            self.frozen_lines = None;
-        }
-    }
-
-    fn selected_lines(lines: &mut CopyLines<'_>, first: usize, last: usize) -> String {
-        let mut text = String::new();
-        for row in first..=last {
-            if row != first {
-                text.push('\n');
-            }
-            text.push_str(lines.line(row));
-        }
-        text
-    }
-
     fn selection(&self, parser: &mut Parser) -> Option<String> {
         let anchor = self.anchor?;
         let reversed = anchor.row > self.cursor.row
@@ -2389,10 +2317,13 @@ impl CopyModeState {
         let end_row = end.row.min(self.bottom_row(parser));
         let mut output = String::new();
         if self.selection_mode == SelectionMode::Line {
-            return Some(self.frozen_line_selection().map_or_else(
-                || Self::selected_lines(&mut CopyLines::new(parser, self.history_floor), start.row, end_row),
-                |lines| lines.text.clone(),
-            ));
+            for row in start.row..=end_row {
+                output.push_str(&self.row_text(parser, row).unwrap_or_default());
+                if row != end_row {
+                    output.push('\n');
+                }
+            }
+            return Some(output);
         }
         if self.rectangle {
             let from = start.col.min(end.col);
