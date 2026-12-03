@@ -218,6 +218,11 @@ impl Screen {
         self.grid_mut().erase_all_scrollback(|_| {});
     }
 
+    /// Clears primary scrollback without switching away from the alternate screen.
+    pub fn clear_primary_scrollback(&mut self) {
+        self.grid.erase_all_scrollback(|_| {});
+    }
+
     /// Returns the current position in the scrollback.
     ///
     /// This position indicates the offset from the top of the screen, and is

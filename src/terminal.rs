@@ -53,7 +53,7 @@ impl PaneTerminal {
                 self.history_floor = 0;
             }
             TerminalControl::ClearHistory => {
-                self.parser.screen_mut().clear_scrollback();
+                self.parser.screen_mut().clear_primary_scrollback();
                 self.history_floor = 0;
             }
         }
@@ -844,6 +844,22 @@ mod tests {
     use std::num::NonZeroU16;
 
     use super::*;
+
+    #[test]
+    fn clear_history_in_alternate_screen_clears_primary_scrollback() {
+        let mut terminal = PaneTerminal::new(Size::new(16, 2), 16);
+        terminal.feed(b"history\r\nprimary\r\nvisible");
+        assert_eq!(terminal.parser.screen().scrollback_len(), 1);
+        terminal.feed(b"\x1b[?1049hEditor");
+
+        terminal.apply_control(TerminalControl::ClearHistory);
+
+        assert!(terminal.parser.screen().alternate_screen());
+        assert_eq!(terminal.parser.screen().contents(), "Editor");
+        terminal.feed(b"\x1b[?1049l");
+        assert_eq!(terminal.parser.screen().scrollback_len(), 0);
+        assert_eq!(terminal.parser.screen().contents(), "primary\nvisible");
+    }
 
     #[derive(Debug, Eq, PartialEq)]
     struct ScreenSnapshot {
