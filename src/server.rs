@@ -9324,6 +9324,17 @@ impl ServerState {
         Ok(String::new())
     }
 
+    fn prepare_display_copy_sources(&mut self, session_id: u64) -> Option<()> {
+        let session = self.sessions.iter_mut().find(|session| session.id == session_id)?;
+        let window = session.windows.iter_mut().find(|window| window.index == session.active_window)?;
+        for pane in &mut window.panes {
+            if pane.copy_mode.is_some() {
+                ensure_copy_source_parser(&mut pane.copy_source, pane.rect, self.history_limit);
+            }
+        }
+        Some(())
+    }
+
     fn display_snapshot(&self, session_id: u64, client_id: Option<u64>) -> Option<DisplaySnapshot<'_>> {
         let session = self.sessions.iter().find(|session| session.id == session_id)?;
         let window = session.active_window()?;
@@ -9355,6 +9366,7 @@ impl ServerState {
         client_id: u64,
         clear: bool,
     ) -> Option<(DisplayFrame, Option<u64>)> {
+        self.prepare_display_copy_sources(session_id)?;
         let snapshot = self.display_snapshot(session_id, Some(client_id))?;
         let effect = snapshot.client?.effects.front(self.render_revision);
         let effect_id = effect.map(|record| record.id);
@@ -9396,6 +9408,7 @@ impl ServerState {
             Some(frame.bytes)
         } else {
             let effect = self.clipboard_pending.take().and_then(|data| clipboard_effect(&data));
+            self.prepare_display_copy_sources(session_id)?;
             let snapshot = self.display_snapshot(session_id, None)?;
             Some(snapshot.compose(clear, effect.as_ref().map(Effect::bytes)).bytes)
         }
@@ -10267,6 +10280,14 @@ fn copy_source_parser(
     rect: Rect,
     history_limit: usize,
 ) -> Option<CopySourceView<'_>> {
+    Some(CopySourceView(ensure_copy_source_parser(source, rect, history_limit)?))
+}
+
+fn ensure_copy_source_parser(
+    source: &mut Option<CopySource>,
+    rect: Rect,
+    history_limit: usize,
+) -> Option<&mut Parser> {
     let source = source.as_mut()?;
     let (rows, cols) = (rect.rows.max(1), rect.cols.max(1));
     if source.parser.as_ref().is_some_and(|cached| {
@@ -10287,7 +10308,7 @@ fn copy_source_parser(
             })
         }
     };
-    Some(CopySourceView(&mut cached.parser))
+    Some(&mut cached.parser)
 }
 
 fn replayed_copy_source_parser(pane: &Pane, history_limit: usize) -> Option<Parser> {
@@ -16821,6 +16842,19 @@ mod tests {
                 .windows(b"TARGET LINE".len())
                 .any(|window| window == b"TARGET LINE")
         );
+
+        state.resize_session(session_id, Size::new(40, 7), true);
+        let (_, client_id) = state.register_client(Some("render-source"), Size::new(40, 7))
+            .expect("attach to resized source copy mode");
+        for _ in 0..2 {
+            let (frame, _) = state.prepare_attach_frame(session_id, client_id, true)
+                .expect("render resized source copy mode");
+            assert!(frame.bytes.windows(b"SOURCE LINE".len()).filter(|bytes| *bytes == b"SOURCE LINE").count() >= 2);
+            let pane = state.find_pane(target_id).expect("target pane");
+            let cached = pane.copy_source.as_ref().and_then(|source| source.parser.as_ref())
+                .expect("retain the source parser between redraws");
+            assert_eq!((cached.rows, cached.cols), (pane.rect.rows, pane.rect.cols));
+        }
     }
 
     #[test]

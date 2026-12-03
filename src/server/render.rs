@@ -7,12 +7,11 @@ use crate::model::Size;
 use crate::terminal;
 
 use super::{
-    AttachedClient, AttachedPrompt, CellStyle, HashMap, Pane, Parser, Session, Window,
+    AttachedClient, AttachedPrompt, CellStyle, HashMap, Session, Window,
     append_cell_style, copy_mode_line_number_width_from_mode, display_prompt_input,
     format_display_width, pane_content_rect, parse_on_off, render_buffer_mode_overlay,
     render_client_mode_overlay, render_copy_mode_position, render_layout_separators,
     render_pane_scrollbar, render_panes_mode_overlay, render_status_line, render_tree_mode_overlay,
-    replayed_copy_source_parser,
 };
 
 pub(super) struct DisplaySnapshot<'a> {
@@ -58,27 +57,6 @@ impl DisplayCursor {
             output.extend_from_slice(format!("\x1b[{row};{col}H\x1b[?25h").as_bytes());
         }
     }
-}
-
-fn uncached_copy_source(pane: &Pane, history_limit: usize) -> Option<Parser> {
-    let source = pane.copy_source.as_ref()?;
-    let is_current = source.parser.as_ref().is_some_and(|cached| {
-        cached.rows == pane.rect.rows.max(1)
-            && cached.cols == pane.rect.cols.max(1)
-            && cached.history_limit == history_limit
-            && cached.parser.screen().scrollback() == 0
-    });
-    if is_current {
-        None
-    } else {
-        replayed_copy_source_parser(pane, history_limit)
-    }
-}
-
-fn display_copy_parser<'a>(pane: &'a Pane, fallback: Option<&'a Parser>) -> &'a Parser {
-    fallback
-        .or_else(|| pane.copy_source.as_ref()?.parser.as_ref().map(|cached| &cached.parser))
-        .unwrap_or(&pane.parser)
 }
 
 fn prompt_column(width: u16, prompt: &str) -> u16 {
@@ -142,8 +120,9 @@ impl DisplaySnapshot<'_> {
             let content_rect =
                 pane_content_rect(pane, &window.options, options, history_limit);
             if let Some(mode) = &pane.copy_mode {
-                let fallback = uncached_copy_source(pane, history_limit);
-                let parser = display_copy_parser(pane, fallback.as_ref());
+                let parser = pane.copy_source.as_ref().map_or(&pane.parser, |source| {
+                    &source.parser.as_ref().expect("prepared copy source").parser
+                });
                 let (cursor_row, cursor_col) = mode.cursor_viewport(parser);
                 let hide_position = mode.hide_position;
                 let viewport_start = mode.viewport_start(parser);
