@@ -13400,72 +13400,66 @@ fn format_regex_replace(
     output
 }
 
-fn normalize_strftime_percents(format: &str, mut padding_left: usize) -> Option<String> {
-    let mut normalized = String::new();
-    let mut rest = format;
-    while let Some(percent) = rest.find('%') {
-        normalized.push_str(&rest[..percent]);
-        rest = &rest[percent + 1..];
-
-        let flags_end = rest.bytes().take_while(|byte| b"_-0^#".contains(byte)).count();
-        let (flags, width_and_conversion) = rest.split_at(flags_end);
-        let width_end = width_and_conversion.bytes().take_while(u8::is_ascii_digit).count();
-        let (width, conversion) = width_and_conversion.split_at(width_end);
-        let conversion = conversion.strip_prefix(['E', 'O']).unwrap_or(conversion);
-        let specifier = conversion.chars().next();
-        let consumed = rest.len() - conversion.len() + specifier.map_or(0, char::len_utf8);
-
-        if matches!(specifier, None | Some('%')) {
-            let literal_suffix = if specifier.is_none() { rest } else { "" };
-            let width = if width.is_empty() { 0 } else { width.parse::<usize>().ok()? };
-            let padding = width.saturating_sub(1 + literal_suffix.len());
-            padding_left = padding_left.checked_sub(padding)?;
-            let pad = if flags.bytes().rfind(|byte| b"_-0".contains(byte)) == Some(b'0') {
-                '0'
-            } else {
-                ' '
-            };
-            normalized.extend(std::iter::repeat_n(pad, padding));
-            normalized.push_str("%%");
-            normalized.push_str(literal_suffix);
-        } else {
-            normalized.push('%');
-            normalized.push_str(&rest[..consumed]);
-        }
-        rest = &rest[consumed..];
+fn escape_unterminated_strftime_directive(format: &str, max_output: usize) -> Option<String> {
+    let (prefix, suffix) = format.rsplit_once('%')?;
+    let width_and_modifier = suffix.trim_start_matches(['_', '-', '0', '^', '#', '+']);
+    let modifier = width_and_modifier.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if !matches!(modifier, "" | "E" | "O") {
+        return None;
     }
-    normalized.push_str(rest);
-    Some(normalized)
+    let flags = &suffix[..suffix.len() - width_and_modifier.len()];
+    let width = &width_and_modifier[..width_and_modifier.len() - modifier.len()];
+    let width = if width.is_empty() || flags.contains('+') {
+        0
+    } else {
+        width.parse::<usize>().ok()?
+    };
+    let padding = width.saturating_sub(1 + suffix.len());
+    if width.max(1 + suffix.len()) > max_output {
+        return None;
+    }
+    let pad = if flags.bytes().rfind(|byte| b"_-0".contains(byte)) == Some(b'0') {
+        '0'
+    } else {
+        ' '
+    };
+    let mut escaped = prefix.to_owned();
+    escaped.extend(std::iter::repeat_n(pad, padding));
+    escaped.push_str("%%");
+    escaped.push_str(suffix);
+    Some(escaped)
 }
 
-fn format_strftime(timestamp: i64, format: &str) -> String {
-    let mut buffer = [0u8; 2048];
-    let normalized;
-    let format = if cfg!(target_env = "musl") && format.contains('%') {
-        let Some(compatible) = normalize_strftime_percents(format, buffer.len() - 1) else {
-            return String::new();
-        };
-        normalized = compatible;
-        normalized.as_str()
-    } else {
-        format
-    };
-    let Ok(format) = CString::new(format) else {
-        return String::new();
-    };
-    let mut broken_down = unsafe { std::mem::zeroed::<libc::tm>() };
-    if unsafe { libc::localtime_r(&timestamp, &mut broken_down) }.is_null() {
-        return String::new();
-    }
+fn try_strftime(format: &str, broken_down: &libc::tm, buffer: &mut [u8]) -> Option<String> {
+    let format = CString::new(format!("x{format}")).ok()?;
+    // SAFETY: format is NUL-terminated, broken_down was filled by localtime_r,
+    // and buffer is writable for exactly the length supplied.
     let length = unsafe {
         libc::strftime(
             buffer.as_mut_ptr().cast(),
             buffer.len(),
             format.as_ptr().cast(),
-            &broken_down,
+            broken_down,
         )
     };
-    String::from_utf8_lossy(&buffer[..length]).into_owned()
+    Some(String::from_utf8_lossy(buffer.get(1..length)?).into_owned())
+}
+
+fn format_strftime(timestamp: i64, format: &str) -> String {
+    const MAX_OUTPUT: usize = 2047;
+    let mut buffer = [0u8; MAX_OUTPUT + 2];
+    // SAFETY: libc::tm accepts an all-zero initial buffer.
+    let mut broken_down = unsafe { std::mem::zeroed::<libc::tm>() };
+    // SAFETY: timestamp is readable and broken_down is writable for libc::tm.
+    if unsafe { libc::localtime_r(&timestamp, &mut broken_down) }.is_null() {
+        return String::new();
+    }
+    try_strftime(format, &broken_down, &mut buffer)
+        .or_else(|| {
+            let escaped = escape_unterminated_strftime_directive(format, MAX_OUTPUT)?;
+            try_strftime(&escaped, &broken_down, &mut buffer)
+        })
+        .unwrap_or_default()
 }
 
 fn format_timestamp(value: &str) -> Option<i64> {

@@ -393,7 +393,7 @@ write callback), `window.c` (destroy readiness and teardown), `server-fn.c`
 
 - **Area:** Format parity
 - **Where:** `src/server.rs` `format_strftime`
-- **Problem:** Unsupported conversions such as `%Q` produce empty output with musl and are preserved literally by pinned tmux 3.8 on glibc. TMUX-82 handles literal percent conversions and unterminated directives, not unknown conversion specifiers.
+- **Problem:** Unsupported conversions such as `%Q` produce empty output with musl and are preserved literally by pinned tmux 3.8 on glibc. TMUX-82 retries rejected unterminated directives, not unknown conversion specifiers.
 - **Recommendation:** Establish the reference behavior across supported hosts before normalizing unsupported directives. Keep valid platform-specific directives and their arguments intact.
 - **Fix with:** reference-parity
 - **Effort:** S

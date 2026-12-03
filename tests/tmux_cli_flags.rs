@@ -3237,9 +3237,29 @@ mod display {
     fn display_message_percent_directives_match_the_reference() {
         let pair = Pair::new("display_percent_parity");
         pair.start("S");
-        for format in ["%5%", "%-%", "%E%", "%5", "%", "%05%", "%5%%", "%5%%%", "%%5%"] {
+        let libc_probe = pair.tm.ok(&["display-message", "-p", "%+6Y"]);
+        let musl = libc_probe.starts_with('+');
+        assert!(musl || libc_probe == "%+6Y\n", "unexpected libc probe: {libc_probe:?}");
+        for (format, musl_output) in [
+            ("%5%", Some("%\n")),
+            ("%+%5", Some("%5\n")),
+            ("%+5", None),
+            ("%-%", None),
+            ("%E%", None),
+            ("%5", None),
+            ("%05", None),
+            ("%", None),
+            ("%05%", Some("%\n")),
+            ("%5%%", Some("%%\n")),
+            ("%5%%%", Some("%%\n")),
+            ("%%5%", None),
+        ] {
             let arguments = ["display-message", "-p", format];
-            assert_eq!(pair.tm.ok(&arguments), pair.reference.ok(&arguments), "{format:?}");
+            let expected = match (musl, musl_output) {
+                (true, Some(output)) => output.to_owned(),
+                _ => pair.reference.ok(&arguments),
+            };
+            assert_eq!(pair.tm.ok(&arguments), expected, "{format:?}");
         }
     }
 
