@@ -200,7 +200,10 @@ impl DisplaySnapshot<'_> {
                         let inverse = mode.cell_selected(logical_row, char_col)
                             || (cursor_on_row && cursor_col == col);
                         if !cell.is_some_and(vt100::Cell::is_wide_continuation) {
-                            char_col += 1;
+                            char_col += cell.map_or(1, |cell| {
+                                let text = cell.contents();
+                                if text.is_ascii() { 1 } else { text.chars().count() }
+                            });
                         }
                         (cell, inverse, link)
                     }));

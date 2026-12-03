@@ -15714,6 +15714,32 @@ mod tests {
     }
 
     #[test]
+    fn copy_highlights_the_selected_character_after_a_combining_mark() {
+        let mut fixture = RenderBenchmark::new(40, 8, 1);
+        let pane = &mut fixture.state.sessions[0].windows[0].panes[0];
+        pane.parser.process("\x1b[He\u{301}BC\x1b[1;4H".as_bytes());
+        let pane_id = pane.id;
+        fixture.state.enter_copy_mode(Some("render-benchmark"), None, false, false, false).unwrap();
+        for action in [
+            CopyAction::StartOfLine,
+            CopyAction::CursorRight,
+            CopyAction::CursorRight,
+            CopyAction::BeginSelection,
+            CopyAction::StopSelection,
+        ] {
+            fixture.state.execute_copy_action(pane_id, action, 1).unwrap();
+        }
+        let mode = fixture.state.find_pane_mut(pane_id).unwrap().copy_mode.as_mut().unwrap();
+        mode.hide_position = true;
+        assert!(mode.cell_selected(0, 2));
+        let mut screen = Parser::new(NonZeroU16::new(8).unwrap(), NonZeroU16::new(40).unwrap(), 0);
+        screen.process(&fixture.render_delta_frame());
+        assert_eq!(screen.screen().cell(0, 1).unwrap().contents(), "B");
+        assert!(screen.screen().cell(0, 1).unwrap().inverse());
+        assert!(!screen.screen().cell(0, 2).unwrap().inverse());
+    }
+
+    #[test]
     fn terminal_path_decodes_osc7_uri_forms_headlessly() {
         assert_eq!(
             terminal_path(b"\x1b]7;file://localhost/tmp/a%20b\x07"),
