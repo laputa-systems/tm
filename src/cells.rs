@@ -1,4 +1,26 @@
 use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
+
+pub(crate) fn display_units(text: &str) -> impl Iterator<Item = &str> {
+    let mut chars = text.char_indices().peekable();
+    std::iter::from_fn(move || {
+        let (start, base) = chars.next()?;
+        if char_width(base, 0) > 0 && !base.is_control() {
+            chars.next_if(|&(_, next)| next == '\u{fe0f}');
+        }
+        let end = chars.peek().map_or(text.len(), |&(end, _)| end);
+        Some(&text[start..end])
+    })
+}
+
+pub(crate) fn display_unit_width(unit: &str, column: usize) -> usize {
+    let base = unit.chars().next().expect("nonempty display unit");
+    if base != '\u{fe0f}' && unit.ends_with('\u{fe0f}') {
+        unit.width()
+    } else {
+        char_width(base, column)
+    }
+}
 
 pub(crate) fn char_width(character: char, current: usize) -> usize {
     if character == '\t' {

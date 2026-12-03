@@ -236,7 +236,8 @@ impl SurfaceInput {
                         }
                     }
                     Command::Text(ref range, style) => {
-                        for character in layer.text[range.clone()].chars() {
+                        for unit in crate::cells::display_units(&layer.text[range.clone()]) {
+                            let character = unit.chars().next().expect("nonempty display unit");
                             if character == '\t' {
                                 col = (col / 8 * 8 + 8).min(cols - 1);
                             } else if character == '\r' {
@@ -244,7 +245,7 @@ impl SurfaceInput {
                             } else if character == '\n' {
                                 surface.advance_row(&mut row);
                             } else if !character.is_control() {
-                                match crate::cells::char_width(character, col) {
+                                match crate::cells::display_unit_width(unit, col) {
                                     0 if col > 0 => {
                                         let mut index = row * cols + col - 1;
                                         if surface.cells[index].continuation() {
@@ -254,8 +255,7 @@ impl SurfaceInput {
                                     }
                                     0 => {}
                                     width => {
-                                        let mut utf8 = [0; 4];
-                                        let cell = Cell::Drawn(DrawnCell::new(character.encode_utf8(&mut utf8), style, width == 2));
+                                        let cell = Cell::Drawn(DrawnCell::new(unit, style, width == 2));
                                         surface.put(&mut row, &mut col, cell);
                                     }
                                 }
