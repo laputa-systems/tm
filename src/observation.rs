@@ -178,7 +178,7 @@ impl Observer {
         let ((first_row, first_col), (last_row, last_col)) = self.selection?;
         let screen = self.terminal.parser.screen();
         let (rows, cols) = screen.size();
-        if last_row >= rows.get() || first_col >= cols.get() || last_col >= cols.get() {
+        if last_row >= rows.get() || first_col >= cols.get() || last_col > cols.get() {
             return None;
         }
         let selected = (first_row..=last_row).map(|row| {
@@ -240,4 +240,30 @@ fn summarize(rows: impl Iterator<Item = String>) -> String {
     }
     safe.truncate(safe.trim_end_matches('\n').len());
     safe
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_may_end_at_the_exclusive_right_edge() {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let mut terminal = PaneTerminal::new(crate::model::Size::new(4, 2), 0);
+        terminal.feed_replica(b"abcd");
+        let mut observer = Observer {
+            socket,
+            cursor: Cursor { daemon: [0; 2], backend: BACKEND, cut: Default::default() },
+            pane: 0,
+            terminal,
+            history_policy: None,
+            viewport: 0,
+            selection: None,
+            ended: false,
+        };
+        observer.select((0, 0), (0, 4));
+        assert_eq!(observer.selected_text().as_deref(), Some("abcd"));
+        observer.select((0, 0), (0, 5));
+        assert_eq!(observer.selected_text(), None);
+    }
 }
