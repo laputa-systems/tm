@@ -1182,6 +1182,19 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_a_pane_ends_the_bottom_wrap_before_it_scrolls_into_history() {
+        let mut parser = Parser::new(NonZeroU16::new(3).unwrap(), NonZeroU16::new(5).unwrap(), 8);
+        parser.process(b"abcde \x1b[1;1H");
+        assert!(parser.screen().row_wrapped(0));
+        assert!(resize_parser_to_rect(&mut parser, 1, 5));
+        parser.process(b"\r\nnext");
+        assert_eq!(parser.screen().scrollback_len(), 1);
+        parser.screen_mut().set_scrollback(1);
+        assert_eq!(parser.screen().contents(), "abcde");
+        assert!(!parser.screen().row_wrapped(0));
+    }
+
+    #[test]
     fn shrinking_a_pane_keeps_its_newest_visible_rows() {
         let mut pane = Pane::empty(1, 0, Size::new(20, 6)).expect("empty resize pane");
         pane.parser

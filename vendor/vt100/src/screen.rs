@@ -160,8 +160,11 @@ impl Screen {
             .collect::<alloc::vec::Vec<_>>();
         self.set_size(rows, cols);
         let grid = self.grid_mut();
-        for (target, mut source) in grid.drawing_rows_mut().zip(saved) {
+        for (index, (target, mut source)) in grid.drawing_rows_mut().zip(saved).enumerate() {
             source.resize(cols.get(), crate::Cell::new());
+            if index + 1 == usize::from(rows.get()) {
+                source.wrap(false);
+            }
             *target = source;
         }
         cursor.row = cursor.row.saturating_sub(first_row).min(rows.get() - 1);
