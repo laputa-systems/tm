@@ -874,7 +874,7 @@ fn assert_frozen_selection_survives_resize(
     widths: &[u16],
     anchor: (usize, usize),
     cursor: (usize, usize),
-    select_line: bool,
+    line_selection: Option<(usize, bool)>,
     expected: &str,
 ) {
     use crate::copy_mode::{CopyAction, CopyPosition};
@@ -893,8 +893,8 @@ fn assert_frozen_selection_survives_resize(
             history_floor: 0,
         });
         mode.cursor = CopyPosition { row: cursor.0, col: cursor.1 };
-        if select_line {
-            mode.execute(&mut copy.parser, CopyAction::SelectLine, 1);
+        if let Some((count, _)) = line_selection {
+            mode.execute(&mut copy.parser, CopyAction::SelectLine, count);
         } else {
             mode.anchor = Some(CopyPosition { row: anchor.0, col: anchor.1 });
             if keys == CopyModeKeys::Vi {
@@ -920,6 +920,21 @@ fn assert_frozen_selection_survives_resize(
         for (index, &width) in widths.iter().chain(&[source_width]).enumerate() {
             copy.resize(Size::new(width, 4 + index as u16 % 2), &mut mode);
             assert_eq!(selection(&mut mode, &mut copy).as_deref(), Some(expected), "{keys:?}, width {width}");
+            if line_selection.is_some_and(|(_, move_left)| move_left) {
+                mode.execute(&mut copy.parser, CopyAction::CursorLeft, 1);
+                assert_eq!(selection(&mut mode, &mut copy).as_deref(), Some(expected), "{keys:?}, width {width}, after left");
+            }
+            if line_selection.is_some() {
+                let screen = copy.parser.screen();
+                let mut highlighted = String::new();
+                for row in 0..screen.scrollback_len() + usize::from(screen.size().0.get()) {
+                    let line = screen.retained_row_copy_text(row).unwrap();
+                    highlighted.extend(line.chars().enumerate().filter_map(|(col, ch)| {
+                        mode.cell_selected(row, col).then_some(ch)
+                    }));
+                }
+                assert_eq!(highlighted, expected.replace('\n', ""), "{keys:?}, width {width}");
+            }
         }
     }
 }
@@ -927,25 +942,37 @@ fn assert_frozen_selection_survives_resize(
 #[cfg(test)]
 #[test]
 fn frozen_selection_resize_preserves_combining_text() {
-    assert_frozen_selection_survives_resize("e\u{301}xyz", 4, &[4], (0, 0), (0, 5), false, "e\u{301}xyz");
+    assert_frozen_selection_survives_resize("e\u{301}xyz", 4, &[4], (0, 0), (0, 5), None, "e\u{301}xyz");
 }
 
 #[cfg(test)]
 #[test]
 fn frozen_selection_resize_preserves_emoji_boundaries() {
-    assert_frozen_selection_survives_resize("abc❤️Ztail", 5, &[12, 7, 10], (1, 0), (1, 1), false, "Z");
+    assert_frozen_selection_survives_resize("abc❤️Ztail", 5, &[12, 7, 10], (1, 0), (1, 1), None, "Z");
 }
 
 #[cfg(test)]
 #[test]
 fn frozen_selection_resize_does_not_extend_line_selection() {
-    assert_frozen_selection_survives_resize("abcdefgh", 4, &[8, 5, 2], (0, 0), (0, 0), true, "abcd");
+    assert_frozen_selection_survives_resize("abcdefgh", 4, &[8, 5, 2], (0, 0), (0, 0), Some((1, false)), "abcd");
 }
 
 #[cfg(test)]
 #[test]
 fn frozen_selection_resize_preserves_tabs_and_blank_cells_inside_a_line() {
-    assert_frozen_selection_survives_resize("ab\tcd\x1b[3CX", 16, &[6, 9, 7], (0, 0), (0, 9), false, "ab      cd   X");
+    assert_frozen_selection_survives_resize("ab\tcd\x1b[3CX", 16, &[6, 9, 7], (0, 0), (0, 9), None, "ab      cd   X");
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_line_selection_resize_preserves_soft_row_newlines() {
+    assert_frozen_selection_survives_resize("ab界界cd", 4, &[5, 8, 6], (0, 0), (0, 0), Some((2, false)), "ab界\n界cd");
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_line_selection_resize_ignores_horizontal_cursor_motion() {
+    assert_frozen_selection_survives_resize("abcdefgh", 4, &[8, 5], (0, 0), (0, 0), Some((1, true)), "abcd");
 }
 
 pub(crate) struct Window {
