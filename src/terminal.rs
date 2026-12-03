@@ -503,6 +503,28 @@ impl Capabilities {
         }
         capabilities
     }
+
+    pub(crate) fn observe_attach_modes(&mut self, mut bytes: &[u8]) {
+        if let Some(rest) = bytes.strip_prefix(SYNC_BEGIN) {
+            self.sync_end = Some(SYNC_END);
+            bytes = rest;
+        }
+        // The attach encoder prefixes display bytes with mode transitions.
+        // Stop at the first display byte rather than looking inside the frame.
+        while let Some((sequence, rest)) = [
+            ALTERNATE_ENTER, ALTERNATE_LEAVE, MOUSE_ENABLE, MOUSE_DISABLE,
+            PASTE_ENABLE, PASTE_DISABLE, FOCUS_ENABLE, FOCUS_DISABLE,
+            EXTKEYS_ENABLE, EXTKEYS_DISABLE,
+        ].into_iter().find_map(|sequence| bytes.strip_prefix(sequence).map(|rest| (sequence, rest))) {
+            match sequence {
+                PASTE_ENABLE => self.paste_disable = Some(PASTE_DISABLE),
+                FOCUS_ENABLE => self.focus_disable = Some(FOCUS_DISABLE),
+                EXTKEYS_ENABLE => self.extkeys_disable = Some(EXTKEYS_DISABLE),
+                _ => {}
+            }
+            bytes = rest;
+        }
+    }
 }
 
 fn wildcard_match(pattern: &str, value: &str) -> bool {

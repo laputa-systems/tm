@@ -524,9 +524,18 @@ fn attach_stream(mut stream: UnixStream, size: Size) -> Result<(), String> {
 
     let mut stdout = io::stdout();
     let mut restored = false;
+    let mut read_error = None;
+    let term = std::env::var("TERM").unwrap_or_default();
+    let features = crate::config::COMPILED_OPTIONS
+        .iter()
+        .find(|(key, _)| *key == "terminal-features")
+        .map(|(_, value)| *value)
+        .unwrap_or("");
+    let mut restore_capabilities = terminal::Capabilities::for_term(&term, features);
     while alive.load(Ordering::Acquire) {
         match read_server_message(&mut stream) {
             Ok(ServerMessage::Render(bytes)) => {
+                restore_capabilities.observe_attach_modes(&bytes);
                 stdout
                     .write_all(&bytes)
                     .map_err(|error| error.to_string())?;
@@ -541,27 +550,24 @@ fn attach_stream(mut stream: UnixStream, size: Size) -> Result<(), String> {
             }
             Ok(ServerMessage::Closed) => break,
             Ok(ServerMessage::Response { .. } | ServerMessage::Output { .. }) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(error) => return Err(error.to_string()),
+            Err(error) => {
+                if error.kind() != io::ErrorKind::UnexpectedEof {
+                    read_error = Some(error.to_string());
+                }
+                break;
+            }
         }
     }
     alive.store(false, Ordering::Release);
     let _ = raw.restore_for_drop();
     if !restored {
-        let term = std::env::var("TERM").unwrap_or_default();
-        let features = crate::config::COMPILED_OPTIONS
-        .iter()
-        .find(|(key, _)| *key == "terminal-features")
-        .map(|(_, value)| *value)
-        .unwrap_or("");
-        let capabilities = terminal::Capabilities::for_term(&term, features);
-        let restore = terminal::restore_sequence(&capabilities);
+        let restore = terminal::restore_sequence(&restore_capabilities);
         stdout
             .write_all(&restore)
             .map_err(|error| error.to_string())?;
         stdout.flush().map_err(|error| error.to_string())?;
     }
-    Ok(())
+    read_error.map_or(Ok(()), Err)
 }
 
 fn forward_input(stream: Arc<Mutex<UnixStream>>, alive: Arc<AtomicBool>) {

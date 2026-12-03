@@ -13,7 +13,7 @@ mod raw_pty;
 use std::time::Duration;
 
 use parity::{Mux, Scratch};
-use ptytest::{ProtocolProfile, PtyTest, Size};
+use ptytest::{ExitStatus, ProtocolProfile, PtyTest, Size};
 use raw_pty::RawClient;
 
 fn create_fixture_session(mux: &Mux) {
@@ -151,6 +151,30 @@ fn runtime_extkeys_feature_uses_the_reference_pair() {
     assert_eq!(count(&client, b"\x1b[>1u"), 0);
     pty_harness::detach(&mut client, &baseline);
     assert_eq!(count(&client, b"\x1b[>4m"), 1);
+}
+
+#[test]
+fn unexpected_disconnect_restores_runtime_terminal_features() {
+    let scratch = Scratch::new("modes-disconnect");
+    let tm = Mux::tm(&scratch, "tm").with_term("xterm-256color");
+    create_fixture_session(&tm);
+    tm.ok(&["set-option", "-s", "terminal-features", "xterm-256color:extkeys:sync"]);
+    let (mut client, baseline) = attach(&tm, "disconnect", ProtocolProfile::disabled());
+    assert_eq!(count(&client, b"\x1b[>4;2m"), 1);
+
+    let pid: libc::pid_t = tm.ok(&["display-message", "-p", "-t", "S", "#{pid}"])
+        .trim().parse().expect("test daemon pid");
+    assert!(pid > 0);
+    // SAFETY: the positive pid belongs to the private daemon under test.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    assert_eq!(
+        client.wait_for_exit(client.deadline(Duration::from_secs(5))).expect("wait for disconnect"),
+        ExitStatus::Code(0)
+    );
+    assert_eq!(count(&client, b"\x1b[>4m"), 1);
+    assert!(client.raw_output().ends_with(b"\x1b[?2026l\x1b[?25h\x1b[0m"));
+    client.assert_terminal_restored(&baseline).expect("restore terminal on disconnect");
+    pty_harness::reap(&mut client, Duration::from_secs(5)).expect("reap disconnected client");
 }
 
 const MODES: [(&str, &[u8], &[u8]); 6] = [
