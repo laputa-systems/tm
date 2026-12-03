@@ -4,23 +4,39 @@ use std::collections::HashSet;
 pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CELLS: usize = 3 * 1024 * 1024;
 
+pub(crate) struct AllocationBudget(usize);
+
+impl AllocationBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self(limit)
+    }
+
+    pub(crate) fn charge(&mut self, bytes: usize) -> Option<()> {
+        self.0 = self.0.checked_sub(bytes)?;
+        Some(())
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.0
+    }
+}
+
 pub(crate) struct RetainedBudget {
-    remaining: usize,
+    allocation: AllocationBudget,
     seen: HashSet<usize>,
 }
 
 impl RetainedBudget {
     pub(crate) fn new(limit: usize) -> Self {
-        Self { remaining: limit, seen: HashSet::new() }
+        Self { allocation: AllocationBudget::new(limit), seen: HashSet::new() }
     }
 
     pub(crate) fn remaining(&self) -> usize {
-        self.remaining
+        self.allocation.remaining()
     }
 
     pub(crate) fn charge(&mut self, bytes: usize) -> Option<()> {
-        self.remaining = self.remaining.checked_sub(bytes)?;
-        Some(())
+        self.allocation.charge(bytes)
     }
 
     pub(crate) fn charge_shared<T>(&mut self, ptr: *const T, bytes: usize) -> Option<()> {
@@ -93,11 +109,26 @@ impl<'a> Encoder<'a> {
 pub(crate) struct Decoder<'a> {
     bytes: &'a [u8],
     cells: usize,
+    allocation: AllocationBudget,
 }
 
 impl<'a> Decoder<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Option<Self> {
-        (bytes.len() <= MAX_BYTES).then_some(Self { bytes, cells: 0 })
+    pub(crate) fn new(bytes: &'a [u8], limit: usize) -> Option<Self> {
+        (bytes.len() <= MAX_BYTES).then_some(Self { bytes, cells: 0, allocation: AllocationBudget::new(limit) })
+    }
+
+    pub(crate) fn charge(&mut self, bytes: usize) -> Option<()> {
+        self.allocation.charge(bytes)
+    }
+
+    pub(crate) fn require_scratch(&self, bytes: usize) -> Option<()> {
+        (bytes <= self.allocation.remaining()).then_some(())
+    }
+
+    pub(crate) fn link(&mut self) -> Option<std::sync::Arc<String>> {
+        let link = self.string()?;
+        self.charge(link.len().checked_add(64)?)?;
+        Some(std::sync::Arc::new(link.to_owned()))
     }
 
     pub(crate) fn rest(&self) -> &'a [u8] {
@@ -137,7 +168,10 @@ impl<'a> Decoder<'a> {
 
     pub(crate) fn cells(&mut self, count: usize) -> Option<()> {
         self.cells += count;
-        (self.cells <= MAX_CELLS && count <= self.bytes.len() / 4).then_some(())
+        if self.cells > MAX_CELLS || count > self.bytes.len() / 4 {
+            return None;
+        }
+        self.charge(count * core::mem::size_of::<crate::Cell>())
     }
 
     pub(crate) fn attrs(&mut self) -> Option<Attrs> {

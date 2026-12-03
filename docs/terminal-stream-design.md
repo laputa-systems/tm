@@ -415,6 +415,23 @@ The existing TUI still delivers its policy-filtered live effects independently.
 Do not inject them again through stream replay. A later native interactive
 frontend will require an explicit policy/effect contract; that is outside v1.
 
+Run the development consumer with
+`cargo run --example observe_pane -- SOCKET %PANE_ID`. It prints bounded,
+escaped text summaries, not terminal escape sequences. The same consumer
+provides independent local viewport and selection methods to the integration
+tests. Its reconnect operation needs the original replica; a refusal or EOF
+does not silently switch that replica to a new pane or incarnation.
+
+Protocol version `0x544d000e` carries a typed termination frame with the last
+delivered cut: `Budget`, `Lagged`, `PaneGone` (with the drained flag), or
+`ServerShutdown`. Pane exit advances the sequence once without advancing
+the byte or geometry fence. An observer that cannot fit the next event
+sends `Budget` with its last applied cut and closes without changing its
+replica. A peer that does not read within the bounded write deadline can
+see EOF instead of a termination frame. An unavailable resume cut still
+gets `ResyncRequired`; a retained suffix beyond the live allowance gets
+`Lagged`.
+
 ### Resource bounds and slow consumers
 
 Initial limits below are explicit implementation limits for the new stream
@@ -430,7 +447,7 @@ zero observers there is no stream journal, replica, worker or polling loop.
 | Concurrent checkpoint construction | 1 per daemon; return `Busy` rather than queue unbounded requests |
 | Encoded checkpoint | 32 MiB maximum, chunked; `SnapshotTooLarge` leaves the ordinary pane/TUI working |
 | Aggregate daemon stream reservations | 128 MiB including journals, pending/in-flight buffers, checkpoint row/backing reservations, encoding allowance and metadata |
-| Reference consumer allocation | 64 MiB total for decoded terminal/sidecars, parser, incoming buffers and any old/new replica overlap; validate decoded sizes as well as encoded sizes |
+| Reference consumer allocation | 64 MiB total for decoded terminal/sidecars, parser, incoming buffers and mutation scratch or overlap. Bootstrap and live replay charge before allocating; resize charges both grids and possible scrollback growth, and output charges bounded expansion from the record and retained continuation. |
 
 An oversized canonical pane may be valid for the TUI but unavailable to stream
 v1. Reject it accurately; do not shrink its history or screen to meet the new

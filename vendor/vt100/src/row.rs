@@ -16,6 +16,19 @@ pub struct Row {
 
 impl Row {
     #[cfg(feature = "std")]
+    const BACKING_OVERHEAD: usize = 4 * core::mem::size_of::<Self>() + 128;
+    #[cfg(feature = "std")]
+    const LINK_BYTES: usize = 4 * core::mem::size_of::<(u16, Arc<String>)>();
+    #[cfg(feature = "std")]
+    const TAB_BYTES: usize = 4 * core::mem::size_of::<(u16, u16)>();
+
+    #[cfg(feature = "std")]
+    pub(crate) fn max_backing_bytes(cols: usize) -> Option<usize> {
+        let cell = core::mem::size_of::<crate::Cell>() + Self::LINK_BYTES + Self::TAB_BYTES;
+        Self::BACKING_OVERHEAD.checked_add(cols.checked_mul(cell)?)
+    }
+
+    #[cfg(feature = "std")]
     pub(crate) fn charge_retained(&self, budget: &mut crate::checkpoint::RetainedBudget) -> Option<()> {
         use core::mem::size_of;
         const ARC_HEADER: usize = 2 * size_of::<usize>();
@@ -73,7 +86,10 @@ impl Row {
             return None;
         }
         let wrapped = input.flag()?;
+        input.charge(Self::BACKING_OVERHEAD)?;
         input.cells(usize::from(cols))?;
+        let temporary = usize::from(cols) * core::mem::size_of::<crate::Cell>();
+        input.require_scratch(temporary)?;
         let mut cells = Vec::with_capacity(usize::from(cols));
         for _ in 0..cols {
             let cell = crate::Cell::decode_checkpoint(input)?;
@@ -94,13 +110,15 @@ impl Row {
             {
                 return None;
             }
-            links.cells.push((col, Arc::new(input.string()?.into())));
+            input.charge(Self::LINK_BYTES + 64)?;
+            links.cells.push((col, input.link()?));
         }
         let tab_count = input.short()?;
         if tab_count > cols {
             return None;
         }
         for _ in 0..tab_count {
+            input.charge(Self::TAB_BYTES)?;
             let start = input.short()?;
             let end = input.short()?;
             if start >= end || end > cols || links.tabs.last().is_some_and(|&(_, prev)| prev > start)
@@ -111,6 +129,7 @@ impl Row {
             links.tabs.push((start, end));
         }
         let links = (!links.cells.is_empty() || !links.tabs.is_empty()).then(|| Box::new(links));
+        input.require_scratch(temporary)?;
         Some(Self { cells: cells.into(), wrapped, links })
     }
 

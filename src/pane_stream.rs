@@ -1,8 +1,8 @@
-#![cfg_attr(not(test), allow(dead_code, reason = "internal observation API has no wire caller yet"))]
-
 use std::collections::VecDeque;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, Weak};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::terminal::{CheckpointCut, PaneTerminal, TerminalCheckpointV1, TerminalControl};
 
@@ -11,6 +11,7 @@ const JOURNAL: usize = 4 * 1024 * 1024;
 const LIVE: usize = 1024 * 1024;
 const AGGREGATE: usize = 128 * 1024 * 1024;
 const OBSERVERS: usize = 32;
+const WIRE: usize = 9 * CHUNK;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Refusal {
@@ -19,7 +20,26 @@ pub(crate) enum Refusal {
     SnapshotTooLarge,
     ResyncRequired,
     Ended,
+    UnsupportedBackend,
+    Lagged,
+    Budget,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Termination {
+    Budget,
+    Lagged,
+    PaneGone { drained: bool },
+    ServerShutdown,
+}
+
+impl std::fmt::Display for Termination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for Termination {}
 
 struct Reservation {
     used: Arc<AtomicUsize>,
@@ -68,7 +88,7 @@ impl Default for Admission {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
     Output(Box<[u8]>),
     Control(TerminalControl),
@@ -90,6 +110,10 @@ pub(crate) struct Delivery {
 }
 
 impl Delivery {
+    pub(crate) fn start(&self) -> u64 {
+        self.record.before.byte_offset
+    }
+
     pub(crate) fn event(&self) -> &Event {
         &self.record.event
     }
@@ -101,7 +125,7 @@ impl Delivery {
 
 pub(crate) struct Snapshot {
     checkpoint: TerminalCheckpointV1,
-    cancelled: Arc<AtomicBool>,
+    observer: Arc<Mutex<Observer>>,
     _backing: Reservation,
     _slot: Reservation,
     _wire: Reservation,
@@ -109,19 +133,22 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn cut(&self) -> CheckpointCut {
+        self.checkpoint.cut()
+    }
+
     pub(crate) fn encode(self, mut send: impl FnMut(&[u8]) -> bool) -> Result<(), Refusal> {
         let mut chunk = Vec::with_capacity(CHUNK);
-        let mut cancelled = false;
+        let cancellation = || self.observer.lock().unwrap().cancelled;
+        let mut send_failed = false;
         let mut flush = |chunk: &[u8]| {
-            cancelled = self.cancelled.load(Ordering::Acquire)
-                || !send(chunk)
-                || self.cancelled.load(Ordering::Acquire);
-            (!cancelled).then_some(())
-        };
-        let result = self.checkpoint.write(&mut |mut part| {
-            if self.cancelled.load(Ordering::Acquire) {
+            if cancellation().is_some() {
                 return None;
             }
+            send_failed = !send(chunk);
+            (!send_failed && cancellation().is_none()).then_some(())
+        };
+        let result = self.checkpoint.write(&mut |mut part| {
             while !part.is_empty() {
                 let (prefix, suffix) = part.split_at(part.len().min(CHUNK - chunk.len()));
                 chunk.extend_from_slice(prefix);
@@ -134,14 +161,10 @@ impl Snapshot {
             Some(())
         });
         if result.is_none() {
-            return Err(if cancelled || self.cancelled.load(Ordering::Acquire) {
-                Refusal::ResyncRequired
-            } else {
-                Refusal::SnapshotTooLarge
-            });
+            return Err(cancellation().unwrap_or(if send_failed { Refusal::ResyncRequired } else { Refusal::SnapshotTooLarge }));
         }
         if !chunk.is_empty() && flush(&chunk).is_none() {
-            return Err(Refusal::ResyncRequired);
+            return Err(cancellation().unwrap_or(Refusal::ResyncRequired));
         }
         Ok(())
     }
@@ -151,7 +174,21 @@ struct Observer {
     next: CheckpointCut,
     queued: usize,
     live: Arc<AtomicUsize>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Option<Refusal>,
+    wake: Option<UnixStream>,
+}
+
+impl Observer {
+    fn wake(&self) {
+        if let Some(mut socket) = self.wake.as_ref() {
+            let _ = socket.write(&[1]);
+        }
+    }
+
+    fn cancel(&mut self, reason: Refusal) {
+        self.cancelled.get_or_insert(reason);
+        self.wake();
+    }
 }
 
 struct Journal {
@@ -173,9 +210,9 @@ impl Journal {
             self.bytes -= record._charge.bytes;
             self.observers.retain(|entry| {
                 let Some(entry) = entry.upgrade() else { return false };
-                let observer = entry.lock().unwrap();
+                let mut observer = entry.lock().unwrap();
                 if observer.next.sequence < oldest {
-                    observer.cancelled.store(true, Ordering::Release);
+                    observer.cancel(Refusal::Lagged);
                     return false;
                 }
                 true
@@ -193,35 +230,38 @@ impl Journal {
             let mut observer = entry.lock().unwrap();
             let total = observer.queued.saturating_add(charge).saturating_add(observer.live.load(Ordering::Acquire));
             if total > self.live_limit {
-                observer.cancelled.store(true, Ordering::Release);
+                observer.cancel(Refusal::Lagged);
                 return false;
             }
             observer.queued += charge;
             true
         });
         if self.observers.is_empty() {
-            self.invalidate();
+            self.invalidate(Refusal::Lagged);
             return;
         }
         while self.bytes + charge > self.limit && !self.records.is_empty() {
             self.evict();
         }
         if self.bytes + charge > self.limit || self.observers.is_empty() {
-            self.invalidate();
+            self.invalidate(Refusal::Lagged);
             return;
         }
         let Ok(reservation) = Reservation::take(&self.aggregate, charge, self.aggregate_limit) else {
-            self.invalidate();
+            self.invalidate(Refusal::Budget);
             return;
         };
         self.records.push_back(Arc::new(Record { before, after, event: event(), _charge: reservation }));
         self.bytes += charge;
+        for observer in self.observers.iter().filter_map(Weak::upgrade) {
+            observer.lock().unwrap().wake();
+        }
     }
 
-    fn invalidate(&mut self) {
+    fn invalidate(&mut self, reason: Refusal) {
         self.valid = false;
         for entry in self.observers.drain(..).filter_map(|entry| entry.upgrade()) {
-            entry.lock().unwrap().cancelled.store(true, Ordering::Release);
+            entry.lock().unwrap().cancel(reason);
         }
         self.records = VecDeque::new();
         self.bytes = 0;
@@ -235,11 +275,27 @@ pub(crate) struct Subscription {
 }
 
 impl Subscription {
+    pub(crate) fn set_wake(&mut self, wake: UnixStream) {
+        self.observer.lock().unwrap().wake = Some(wake);
+    }
+
+    pub(crate) fn reserve_wire(&self) -> Result<impl Drop + use<>, Refusal> {
+        let journal = self.journal.lock().unwrap();
+        let observer = self.observer.lock().unwrap();
+        if let Some(reason) = observer.cancelled {
+            return Err(reason);
+        }
+        if observer.queued + observer.live.load(Ordering::Acquire) + WIRE > journal.live_limit {
+            return Err(Refusal::Lagged);
+        }
+        Reservation::take(&observer.live, WIRE, journal.live_limit)
+    }
+
     pub(crate) fn next(&mut self) -> Result<Option<Delivery>, Refusal> {
         let journal = self.journal.lock().unwrap();
         let mut observer = self.observer.lock().unwrap();
-        if observer.cancelled.load(Ordering::Acquire) {
-            return Err(Refusal::ResyncRequired);
+        if let Some(reason) = observer.cancelled {
+            return Err(reason);
         }
         let Some(first) = journal.records.front() else { return Ok(None) };
         let offset = observer.next.sequence.checked_sub(first.before.sequence).ok_or(Refusal::ResyncRequired)?;
@@ -261,11 +317,11 @@ impl Drop for Subscription {
     fn drop(&mut self) {
         let mut journal = self.journal.lock().unwrap();
         let mut observer = self.observer.lock().unwrap();
-        observer.cancelled.store(true, Ordering::Release);
+        observer.cancel(Refusal::ResyncRequired);
         observer.queued = 0;
         journal.observers.retain(|entry| !entry.ptr_eq(&Arc::downgrade(&self.observer)));
         if journal.observers.is_empty() {
-            journal.invalidate();
+            journal.invalidate(Refusal::ResyncRequired);
         }
     }
 }
@@ -319,7 +375,7 @@ impl Sequencer {
 
     fn release_journal(&mut self) {
         if let Some(journal) = self.journal.upgrade() {
-            journal.lock().unwrap().invalidate();
+            journal.lock().unwrap().invalidate(Refusal::ResyncRequired);
         }
         self.journal = Weak::new();
     }
@@ -358,7 +414,7 @@ impl Sequencer {
         let wire = Reservation::take(&observer.live, CHUNK, admission.live)?;
         let snapshot = Snapshot {
             checkpoint: TerminalCheckpointV1::at_cut(terminal, self.cut),
-            cancelled: Arc::clone(&observer.cancelled),
+            observer: Arc::clone(&subscription.observer),
             _backing: backing,
             _slot: slot,
             _lease: Arc::clone(&subscription.lease),
@@ -415,13 +471,14 @@ impl Sequencer {
             records.map(|record| record._charge.bytes).sum()
         };
         if queued > admission.live {
-            return Err(Refusal::Limit);
+            return Err(Refusal::Lagged);
         }
         let observer = Arc::new(Mutex::new(Observer {
             next: cut,
             queued,
             live: Arc::new(AtomicUsize::new(0)),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled: None,
+            wake: None,
         }));
         state.observers.push(Arc::downgrade(&observer));
         drop(state);
@@ -519,7 +576,7 @@ mod tests {
         stream.output(&[0; 128]);
         let pinned = fast.next().unwrap().unwrap();
         stream.output(&[1; 128]);
-        assert!(matches!(slow.next(), Err(Refusal::ResyncRequired)));
+        assert!(matches!(slow.next(), Err(Refusal::Lagged)));
         assert!(matches!(stream.resume(&admission, cut), Err(Refusal::ResyncRequired)));
         assert_eq!(fast.next().unwrap().unwrap().event(), &Event::Output(Box::new([1; 128])));
         drop(slow);

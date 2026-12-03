@@ -1,14 +1,19 @@
 use std::io::{self, Read, Write};
 
 use crate::model::Size;
+use crate::terminal::CheckpointCut;
+
+pub(crate) mod observation;
+use observation::{Cursor, Observe};
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_RENDER_BYTES: usize = MAX_FRAME - 5;
 const MAX_COMMAND_ARGUMENTS: usize = 1024;
-pub(crate) const PROTOCOL_VERSION: u32 = 0x544d_000d;
+pub(crate) const PROTOCOL_VERSION: u32 = 0x544d_000e;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Request {
+    ObservePaneV1(Observe),
     NewSession {
         name: Option<String>,
         detached: bool,
@@ -954,6 +959,15 @@ fn request_payload(request: &Request, caller_pane: Option<u64>) -> io::Result<Ve
             put_optional_string(&mut payload, target);
             put_strings(&mut payload, command)?;
         }
+        Request::ObservePaneV1(observe) => {
+            payload.push(57);
+            payload.extend_from_slice(&observe.pane.to_le_bytes());
+            payload.extend_from_slice(&observe.backend.to_le_bytes());
+            put_bool(&mut payload, observe.resume.is_some());
+            if let Some(cursor) = observe.resume {
+                observation::put_cursor(&mut payload, cursor);
+            }
+        }
     }
     put_optional_u64(&mut payload, caller_pane);
     Ok(payload)
@@ -1300,6 +1314,11 @@ pub(crate) fn read_request(stream: &mut impl Read) -> io::Result<(Request, Optio
             target: decoder.optional_string()?,
             command: decoder.strings()?,
         },
+        57 => Request::ObservePaneV1(Observe {
+            pane: decoder.u64()?,
+            backend: decoder.u32()?,
+            resume: if decoder.bool()? { Some(decoder.cursor()?) } else { None },
+        }),
         _ => return Err(invalid_data("unknown request tag")),
     };
     let caller_pane = decoder.optional_u64()?;
@@ -1414,10 +1433,14 @@ fn write_frame(stream: &mut impl Write, payload: &[u8]) -> io::Result<()> {
 }
 
 fn read_frame(stream: &mut impl Read) -> io::Result<Vec<u8>> {
+    read_frame_limited(stream, MAX_FRAME)
+}
+
+fn read_frame_limited(stream: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     let mut length = [0; 4];
     stream.read_exact(&mut length)?;
     let length = u32::from_le_bytes(length) as usize;
-    if length == 0 || length > MAX_FRAME {
+    if length == 0 || length > limit {
         return Err(invalid_data("invalid frame length"));
     }
     let mut payload = vec![0; length];
@@ -1634,11 +1657,32 @@ impl<'a> Decoder<'a> {
         if !self.bool()? {
             return Ok(None);
         }
+        self.u64().map(Some)
+    }
+
+    fn u64(&mut self) -> io::Result<u64> {
         let mut value = [0; 8];
         for byte in &mut value {
             *byte = self.byte()?;
         }
-        Ok(Some(u64::from_le_bytes(value)))
+        Ok(u64::from_le_bytes(value))
+    }
+
+    fn cursor(&mut self) -> io::Result<Cursor> {
+        Ok(Cursor {
+            daemon: [self.u64()?, self.u64()?],
+            backend: self.u32()?,
+            cut: self.cut()?,
+        })
+    }
+
+    fn cut(&mut self) -> io::Result<CheckpointCut> {
+        Ok(CheckpointCut {
+            incarnation: self.u64()?,
+            sequence: self.u64()?,
+            byte_offset: self.u64()?,
+            geometry_epoch: self.u64()?,
+        })
     }
 
     fn optional_i32(&mut self) -> io::Result<Option<i32>> {
@@ -1825,7 +1869,7 @@ mod tests {
         read_request(&mut std::io::Cursor::new(framed)).map(|(request, _)| request)
     }
 
-    const REQUEST_VARIANTS: usize = 56;
+    const REQUEST_VARIANTS: usize = 57;
 
     trait Source {
         fn flag(&mut self) -> bool;
@@ -2308,6 +2352,7 @@ mod tests {
                 client: source.opt_text(),
                 session: source.text(),
         },
+        56 => Request::ObservePaneV1(Observe { pane: 42, backend: 1, resume: None }),
         43 => Request::RefreshClient {
                 target: source.opt_text(),
         },
@@ -2438,7 +2483,7 @@ mod tests {
         assert_eq!(read_version(&mut std::io::Cursor::new(bytes)).expect("read"), PROTOCOL_VERSION);
     }
 
-    const GOLDEN_VERSION: u32 = 0x544d_000d;
+    const GOLDEN_VERSION: u32 = 0x544d_000e;
 
     const GOLDEN_REQUESTS: [&str; REQUEST_VARIANTS] = [
         "3800000001010200000074320001010200000074360102000000743800020000000300000074313003000000c3a90901030000007431325000180000",
@@ -2497,6 +2542,7 @@ mod tests {
         "09000000300102000000743200",
         "0a00000031010200000074320000",
         "0f000000320102000000743202000000743300",
+        "0f000000392a00000000000000010000000000",
     ];
 
     #[test]

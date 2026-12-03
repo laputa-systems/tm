@@ -32,6 +32,18 @@ pub enum Scrollback {
 
 impl Grid {
     #[cfg(feature = "std")]
+    pub(crate) fn history_growth_bytes(&self, rows: usize) -> Option<usize> {
+        let Some(history) = &self.scrollback else { return Some(0) };
+        let capacity = history.rows.capacity();
+        let len = history.rows.len().saturating_add(rows).min(history.capacity);
+        if len <= capacity {
+            return Some(0);
+        }
+        len.checked_mul(2)?.max(4)
+            .checked_mul(2 * core::mem::size_of::<crate::row::Row>())
+    }
+
+    #[cfg(feature = "std")]
     pub(crate) fn charge_retained(&self, budget: &mut crate::checkpoint::RetainedBudget) -> Option<()> {
         let row_size = core::mem::size_of::<crate::row::Row>();
         budget.charge(self.rows.capacity() * row_size)?;
@@ -283,9 +295,13 @@ impl Grid {
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
+        self.viewport_rows(self.scrollback())
+    }
+
+    pub(crate) fn viewport_rows(&self, offset: usize) -> impl Iterator<Item = &crate::row::Row> {
         self.scrollback
             .as_ref()
-            .map(|s| s.rows.iter().skip(s.rows.len() - s.offset))
+            .map(|s| s.rows.iter().skip(s.rows.len().saturating_sub(offset)))
             .into_iter()
             .flatten()
             .chain(&self.rows)
