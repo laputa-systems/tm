@@ -622,16 +622,35 @@ impl CopySource {
 
     fn restore_at(checkpoint: &TerminalCheckpointV1, size: Size) -> Parser {
         let mut terminal = checkpoint.restore();
-        terminal.parser.screen_mut().set_scrollback(0);
-        terminal.apply_control(TerminalControl::Resize(size));
+        let screen = terminal.parser.screen_mut();
+        screen.set_scrollback(0);
+        if size.cols() < screen.size().1.get() {
+            screen.reflow_copy_view(
+                NonZeroU16::new(size.rows()).unwrap(),
+                NonZeroU16::new(size.cols()).unwrap(),
+                checkpoint.history_floor(),
+            );
+        } else {
+            terminal.apply_control(TerminalControl::Resize(size));
+        }
         terminal.parser
     }
 
-    fn resize(&mut self, size: Size) {
+    fn history_floor(&self) -> usize {
+        if self.parser.screen().size().1 < self.checkpoint.terminal_width() {
+            0
+        } else {
+            self.checkpoint.history_floor()
+        }
+    }
+
+    fn resize(&mut self, size: Size) -> bool {
         let (rows, cols) = self.parser.screen().size();
         if (rows.get(), cols.get()) != (size.rows(), size.cols()) {
             self.parser = Self::restore_at(&self.checkpoint, size);
+            return true;
         }
+        false
     }
 }
 
@@ -691,7 +710,7 @@ impl Pane {
     ) {
         let mut options = options;
         if let Some(source) = &source {
-            options.history_floor = source.checkpoint.history_floor();
+            options.history_floor = source.history_floor();
         }
         let parser = source
             .as_mut()
@@ -776,6 +795,21 @@ fn frozen_copy_source_shrinks_from_live_rows() {
     let copy = CopySource::new(&source, Size::new(20, 2));
     assert_eq!(copy.parser.screen().contents(), "recent\nlive");
     assert_eq!(source.parser.screen().scrollback(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_copy_source_rewraps_text_for_a_narrow_target() {
+    let mut source = PaneTerminal::new(Size::new(18, 2), 16);
+    source.feed(b"abcdefghij\r\nlast");
+
+    let copy = CopySource::new(&source, Size::new(5, 2));
+    let screen = copy.parser.screen();
+    let text: Vec<_> = (0..screen.scrollback_len() + 2)
+        .map(|row| screen.retained_row_text(row).unwrap())
+        .collect();
+    assert_eq!(text, ["abcde", "fghij", "last"]);
+    assert!(screen.retained_row(0).unwrap().wrapped);
 }
 
 pub(crate) struct Window {
@@ -870,8 +904,12 @@ impl Window {
                     pane.rect.rows.max(1),
                 );
                 pane.terminal.apply_control(TerminalControl::Resize(size));
-                if let Some(source) = &mut pane.copy_source {
-                    source.resize(size);
+                if let Some(source) = &mut pane.copy_source
+                    && source.resize(size)
+                    && let Some(mode) = &mut pane.copy_mode
+                {
+                    let history_floor = source.history_floor();
+                    mode.resize_source(&mut source.parser, history_floor);
                 }
             }
         }
