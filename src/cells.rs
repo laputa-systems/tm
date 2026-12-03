@@ -31,7 +31,9 @@ pub(crate) fn char_width(character: char, current: usize) -> usize {
 }
 
 pub(crate) fn display_width(value: &str) -> usize {
-    display_width_of(value.chars())
+    display_units(value).fold(0, |width, unit| {
+        width.saturating_add(display_unit_width(unit, width))
+    })
 }
 
 pub(crate) fn display_width_of(chars: impl Iterator<Item = char>) -> usize {
