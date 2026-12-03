@@ -710,7 +710,8 @@ impl Pane {
     }
 
     pub(crate) fn linked_clone(&self) -> Self {
-        let terminal = TerminalCheckpointV1::after_effects(&self.terminal).into_terminal();
+        let mut terminal = TerminalCheckpointV1::after_effects(&self.terminal).into_terminal();
+        terminal.parser.screen_mut().set_scrollback(0);
         Self {
             id: self.id,
             index: self.index,
@@ -749,6 +750,20 @@ fn linked_clone_keeps_terminal_continuation_without_sharing_parser() {
     alias.terminal.feed(b"\x1b[?47h");
     assert_eq!(alias.terminal.parser.screen().contents(), "X");
     assert!(!pane.terminal.parser.screen().alternate_screen());
+}
+
+#[cfg(test)]
+#[test]
+fn linked_clone_opens_at_live_viewport() {
+    let mut pane = Pane::empty(1, 0, Size::new(20, 2)).unwrap();
+    pane.terminal.feed(b"old\r\nrecent\r\nlive");
+    pane.terminal.parser.screen_mut().set_scrollback(1);
+    assert_eq!(pane.terminal.parser.screen().contents(), "old\nrecent");
+
+    let alias = pane.linked_clone();
+    assert!(alias.copy_mode.is_none());
+    assert_eq!(alias.terminal.parser.screen().contents(), "recent\nlive");
+    assert_eq!(pane.terminal.parser.screen().scrollback(), 1);
 }
 
 pub(crate) struct Window {
