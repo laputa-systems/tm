@@ -73,10 +73,28 @@ before and after. The separate `make perf` run met the 16 ms / 32 KiB fixtures.
 | Four-pane synchronized bell | 344.2 (342.3–357.2) | 236.3 (226.1–257.6) |
 | Copy viewport, 10,000 input rows | 109.2 (108.8–115.3) | 90.89 (86.87–93.04) |
 
-The changed delta costs 44% less (1.78×, below the 2× target). A separate
+Before revising the encoder, the changed delta cost 44% less (1.78×). A separate
 GDB profile recorded 45 stacks in the encoder and 16 in snapshot recording.
 The earlier slow copy path allocated per-cell styles and reconstructed rows
 through the parser's string API; borrowing row cells avoids that work.
+
+Moving recorded cells instead of cloning them, omitting default pane tails
+from snapshots, and limiting the retained baseline to each row's populated
+prefix gave the following medians in a fresh five-pair run:
+
+| Workload | TS1 (µs) | Revised TS2 (µs) |
+| --- | ---: | ---: |
+| One pane | 68.56 | 54.00 |
+| Two panes | 79.02 | 63.78 |
+| Four-pane full frame | 210.2 | 192.1 |
+| Four-pane unchanged delta | 348.8 | 185.6 |
+| Four-pane changed delta | 346.5 | 185.6 |
+| Four-pane synchronized bell | 288.1 | 184.3 |
+| Copy viewport | 90.21 | 74.68 |
+
+The changed delta is 1.87× as fast (46.4% lower cost); it still misses
+the 2× target. The readiness checks passed before and after these pairs and
+`make perf`; the timing spread includes one slower run on each side.
 
 Five paired PTY runs per workload verified visible markers. The table lists
 pooled input-to-marker p95 in ms, median terminal output bytes, and median sum
@@ -108,6 +126,29 @@ qualify the regression limit: high-water sums exceed 5% in some multi-client
 cases, and redraw and reconnect tails need more evidence. Terminal output
 counts cover the PTY readers, not the render socket; CPU ticks are too coarse
 for short interaction samples.
+
+For peak memory, eight alternating pairs per configuration sampled the
+server and all attached clients together throughout typing, reading
+`/proc/<pid>/smaps_rollup` in one sweep about every 2 ms. The peak of these
+sums is distinct from a sum of process high-water marks. Sweeps are
+sequential (worst observed 17.1 ms), so this measures sampled peaks, not
+an exact cgroup high-water mark. Cgroup creation was unavailable.
+
+| Panes/clients | TS1 RSS KiB (range) | Revised TS2 RSS KiB (range) |
+| --- | ---: | ---: |
+| 4/1 | 8,486 (7,936–8,896) | 8,278 (7,668–8,600) |
+| 4/2 | 12,162 (11,676–12,644) | 12,288 (11,600–12,628) |
+| 4/4 | 19,472 (19,100–20,404) | 19,608 (19,164–19,976) |
+| 16/1 | 8,902 (8,632–12,732) | 9,686 (8,568–11,468) |
+| 16/2 | 12,556 (12,180–16,408) | 14,116 (12,232–15,864) |
+| 16/4 | 20,272 (19,480–23,548) | 21,280 (19,844–23,220) |
+
+Before omitting snapshot tails, the 4/4 RSS ranges did not overlap
+(19,612–20,216 vs. 21,012–21,940 KiB, +6.9% at the median), and PSS
+also increased. Afterward 4/4 sampled RSS is up only 0.7% and PSS 3.2%,
+both within the baseline spread. The 16-pane ranges overlap, but the
+median 16/2 and 16/4 PSS increases are large enough to warrant more
+controlled runs; these layouts are not qualified.
 
 **Needs environment:** macOS arm64 and Linux arm64 performance, and
 unprivileged low-overhead Linux lock timing (this host denies perf events and
