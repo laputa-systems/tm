@@ -126,6 +126,32 @@ fn nonreading_pipe_pane_does_not_stop_its_producer() {
 }
 
 #[test]
+fn saturated_pipe_closes_stdin_and_unblocks_helper_sigterm() {
+    let scratch = Scratch::new("pipe-close");
+    let tm = Mux::tm(&scratch, "tm");
+    let root = scratch.root();
+    create_session(&tm, "S", "stty -echo; printf 'READY\\n'; read line; head -c 3000000 /dev/zero | tr '\\000' X; printf '\\nTAIL\\n'; read line; printf 'AFTER_CLOSE\\n'; read line");
+    tm.capture_until("S", "READY", Duration::from_secs(3));
+    let helper = format!(
+        "cd '{}'; trap 'touch term' TERM; touch ready; i=0; while [ ! -f read ]; do [ \"$i\" -lt 120 ] || exit 1; i=$((i+1)); sleep 0.05; done; cat > out && touch eof",
+        root.display()
+    );
+    tm.ok(&["pipe-pane", "-t", "S", "--", &helper]);
+    assert!(wait_for_path(&root.join("ready"), Duration::from_secs(3)));
+    tm.ok(&["send-keys", "-t", "S", "Enter"]);
+    tm.capture_until("S", "TAIL", Duration::from_secs(5));
+    assert_eq!(tm.body(&["display-message", "-p", "-t", "S", "#{pane_pipe}"]), "0");
+    let got_sigterm = wait_for_path(&root.join("term"), Duration::from_secs(2));
+    std::fs::write(root.join("read"), []).expect("release stalled helper");
+    tm.ok(&["send-keys", "-t", "S", "Enter"]);
+    tm.capture_until("S", "AFTER_CLOSE", Duration::from_secs(3));
+    assert!(got_sigterm, "pipe helper did not receive SIGTERM");
+    assert!(wait_for_path(&root.join("eof"), Duration::from_secs(3)), "pipe stdin remained open");
+    let output = std::fs::read(root.join("out")).expect("read pipe prefix");
+    assert!(!output.is_empty() && output.iter().all(|&byte| byte == b'X'));
+}
+
+#[test]
 fn copy_pipe_child_does_not_block_commands() {
     let scratch = Scratch::new("liveness-copy-pipe");
     let tm = Mux::tm(&scratch, "tm");
