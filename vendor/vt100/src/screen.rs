@@ -236,6 +236,26 @@ impl Screen {
         grid.set_pos(cursor);
     }
 
+    /// Rewraps retained cells at a new size for a frozen, display-only copy view.
+    ///
+    /// The oldest rows beyond retained capacity are discarded. This projection
+    /// is not a substitute for resizing a continuing terminal session.
+    pub fn reflow_copy_view(
+        &mut self,
+        rows: core::num::NonZeroU16,
+        cols: core::num::NonZeroU16,
+        history_floor: usize,
+    ) {
+        let size = crate::grid::Size { rows, cols };
+        let projected = self.grid().reflow_copy_view(size, self.grid.scrollback_capacity(), history_floor);
+        if self.alternate_screen() {
+            self.grid.set_size(size, |_| {});
+        } else {
+            self.alternate_grid.set_size(size, |_| {});
+        }
+        *self.grid_mut() = projected;
+    }
+
     /// Returns the current size of the terminal.
     ///
     /// The return value will be (rows, cols).

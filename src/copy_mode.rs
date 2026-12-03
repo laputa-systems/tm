@@ -1168,6 +1168,13 @@ impl CopyModeState {
         self.sync_parser(parser);
     }
 
+    pub(crate) fn resize_source(&mut self, parser: &mut Parser, history_floor: usize) {
+        self.history_floor = history_floor;
+        self.clamp_to_parser(parser);
+        self.update_cursor_x(parser);
+        self.sync_parser(parser);
+    }
+
     /// Apply an output-driven refresh while automatic refresh is enabled.
     /// Selections remain stable, while a view at the live edge follows new
     /// output in the same way tmux's refresh timer does.

@@ -289,6 +289,97 @@ impl Grid {
         }
     }
 
+    pub(crate) fn reflow_copy_view(&self, size: Size, history_limit: usize, floor: usize) -> Self {
+        use crate::row::Row;
+
+        let mut projected = alloc::collections::VecDeque::new();
+        let height = usize::from(size.rows());
+        let width = size.cols();
+        let capacity = history_limit.saturating_add(height);
+        let mut emitted = 0usize;
+        let mut row = Row::new(width);
+        let mut col = 0;
+        let mut cursor = None;
+        let mut push = |row: &mut Row, col: &mut u16, wrapped: bool, emitted: &mut usize| {
+            row.wrap(wrapped);
+            if projected.len() == capacity {
+                projected.pop_front();
+            }
+            projected.push_back(core::mem::replace(row, Row::new(width)));
+            *col = 0;
+            *emitted += 1;
+        };
+
+        let history = self.scrollback_len();
+        let cursor_row = history + usize::from(self.pos.row);
+        for index in floor.min(history)..history + usize::from(self.size.rows()) {
+            let Some(source) = self.retained_row(index) else { break };
+            let source_cursor = (index == cursor_row).then_some(self.pos.col);
+            let mut tabs = source.tabs().iter().peekable();
+            let cells = source.as_cells();
+            let content_end = cells.iter().rposition(|cell| !cell.is_default()).map_or(0, |i| i + 1);
+            let tab_end = source.tabs().last().map_or(0, |&(_, end)| usize::from(end));
+            let end = content_end.max(tab_end).max(usize::from(source_cursor.unwrap_or(0)).min(cells.len()));
+            let mut start = 0;
+            while start < end {
+                let tab = tabs.next_if(|&&(left, _)| usize::from(left) == start);
+                let cell = &cells[start];
+                let is_wide = cell.is_wide() && cells.get(start + 1).is_some_and(crate::Cell::is_wide_continuation);
+                let span = tab.map_or(if is_wide { 2 } else { 1 }, |&(left, right)| right - left);
+                let preserve_tab = tab.is_some() && span <= width - col;
+                let consumed = if tab.is_none() || preserve_tab { span } else { 1 };
+                let placed = if is_wide && width == 1 { 1 } else { consumed };
+                if placed > width - col {
+                    push(&mut row, &mut col, true, &mut emitted);
+                }
+                if let Some(source_col) = source_cursor
+                    && (start..start + usize::from(consumed)).contains(&usize::from(source_col))
+                {
+                    cursor = Some((emitted, col + (source_col - start as u16).min(placed - 1)));
+                }
+                if preserve_tab {
+                    row.tab(col, col + placed);
+                } else {
+                    *row.get_mut(col).unwrap() = cell.clone();
+                    row.set_hyperlink(col, source.hyperlink(start as u16).cloned());
+                    if is_wide && placed == 2 {
+                        *row.get_mut(col + 1).unwrap() = cells[start + 1].clone();
+                        row.set_hyperlink(col + 1, source.hyperlink(start as u16 + 1).cloned());
+                    }
+                }
+                col += placed;
+                start += usize::from(consumed);
+            }
+            if source_cursor.is_some_and(|source_col| usize::from(source_col) >= end) {
+                cursor = Some((emitted, col.min(width - 1)));
+            }
+            if !source.wrapped() {
+                push(&mut row, &mut col, false, &mut emitted);
+            }
+        }
+        if col != 0 {
+            push(&mut row, &mut col, false, &mut emitted);
+        }
+        let visible = projected.len().min(height);
+        let history_rows = projected.len() - visible;
+        let live = projected.split_off(history_rows);
+        let mut grid = Self::new(size, Scrollback::Enabled { capacity: history_limit });
+        grid.rows.extend(live);
+        grid.rows.resize_with(height, || Row::new(width));
+        if let Some((row, col)) = cursor {
+            grid.pos = Pos {
+                row: row.saturating_sub(emitted - visible).min(height - 1) as u16,
+                col,
+            };
+        }
+        if let Some(history) = &mut grid.scrollback {
+            projected.iter_mut().for_each(Row::trim);
+            history.rows = projected;
+            history.unbounded_len = emitted - visible;
+        }
+        grid
+    }
+
     pub fn drawing_rows_mut(
         &mut self,
     ) -> impl Iterator<Item = &mut crate::row::Row> {
