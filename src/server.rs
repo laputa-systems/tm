@@ -1173,7 +1173,7 @@ impl RenderBenchmark {
             .register_client(Some("render-benchmark"), size)
             .expect("register render benchmark client");
         for pane in &mut state.sessions[0].windows[0].panes {
-            pane.parser.process(
+            pane.terminal.parser.process(
                 b"render benchmark 0123456789 abcdefghijklmnopqrstuvwxyz\r\nsecond line\r\n",
             );
         }
@@ -1192,7 +1192,7 @@ impl RenderBenchmark {
         let pane = &mut self.state.sessions[0].windows[0].panes[0];
         for row in 0..history_rows {
             let line = format!("history row {row} 0123456789 abcdefghijklmnopqrstuvwxyz\r\n");
-            pane.parser.process(line.as_bytes());
+            pane.terminal.parser.process(line.as_bytes());
             pane.raw_output.extend_from_slice(line.as_bytes());
         }
         self.state
@@ -1223,8 +1223,7 @@ impl RenderBenchmark {
     #[doc(hidden)]
     #[cfg(feature = "render-bench")]
     pub fn update_pane(&mut self, byte: u8) {
-        self.state.sessions[0].windows[0].panes[0]
-            .parser
+        self.state.sessions[0].windows[0].panes[0].terminal.parser
             .process(&[b'\r', byte]);
         self.state.mark_pane_output_dirty();
     }
@@ -2432,7 +2431,7 @@ impl ServerState {
         });
         if empty {
             let mut pane = Pane::empty(pane_id, index, size).map_err(|error| error.to_string())?;
-            pane.parser = Parser::new(NonZeroU16::new(size.rows().max(1)).unwrap(), NonZeroU16::new(size.cols().max(1)).unwrap(), self.history_limit);
+            pane.terminal = terminal::PaneTerminal::new(size, self.history_limit);
             pane.current_path = None;
             pane.start_path = start_path;
             pane.command_args = command.to_vec();
@@ -2460,7 +2459,7 @@ impl ServerState {
             command.join(" "),
             command.to_vec(),
         );
-        pane.parser = Parser::new(NonZeroU16::new(size.rows().max(1)).unwrap(), NonZeroU16::new(size.cols().max(1)).unwrap(), self.history_limit);
+        pane.terminal = terminal::PaneTerminal::new(size, self.history_limit);
         pane.current_path = None;
         pane.start_path = start_path;
         spawn_reader(Arc::clone(shared), pane_id, pid, reader);
@@ -2571,10 +2570,10 @@ impl ServerState {
             .and_then(Window::active);
         terminal::TerminalModes {
             application_cursor: active.is_some_and(|pane| {
-                pane.parser.screen().application_cursor()
+                pane.terminal.parser.screen().application_cursor()
             }),
             application_keypad: active.is_some_and(|pane| {
-                pane.parser.screen().application_keypad()
+                pane.terminal.parser.screen().application_keypad()
             }),
             alternate: true,
             mouse: self
@@ -2959,7 +2958,7 @@ impl ServerState {
                     .map(|pane| {
                         let extended = match extended_setting.as_str() {
                             "always" => true,
-                            "on" => pane.output_state.extended_keys(),
+                            "on" => pane.terminal.output_state.extended_keys(),
                             _ => false,
                         };
                         let mut bytes = Vec::new();
@@ -2998,7 +2997,7 @@ impl ServerState {
             .find(|session| session.id == session_id)
             .and_then(Session::active_window)
             .and_then(Window::active)
-            .map(|pane| (pane.id, pane.output_state.focus_events()));
+            .map(|pane| (pane.id, pane.terminal.output_state.focus_events()));
         let Some((active_id, active_requests)) = active else {
             return;
         };
@@ -3059,7 +3058,7 @@ impl ServerState {
 
     fn pane_focus_state(&self, pane_id: u64) -> Option<(bool, bool)> {
         self.find_pane(pane_id)
-            .map(|pane| (pane.output_state.focus_events(), pane.focused))
+            .map(|pane| (pane.terminal.output_state.focus_events(), pane.focused))
     }
 
     fn set_pane_focused(&mut self, pane_id: u64, focused: bool) {
@@ -3153,7 +3152,7 @@ impl ServerState {
             .find(|session| session.id == session_id)
             .and_then(Session::active_window)
             .and_then(Window::active)
-            .is_some_and(|pane| pane.parser.screen().bracketed_paste());
+            .is_some_and(|pane| pane.terminal.parser.screen().bracketed_paste());
         let mut normal = Vec::new();
         let mut active = active.is_some();
         let mut index = 0;
@@ -3602,13 +3601,13 @@ impl ServerState {
                 && x < pane.rect.x.saturating_add(pane.rect.cols)
                 && y >= pane.rect.y
                 && y < pane.rect.y.saturating_add(pane.rect.rows)
-                && pane.parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
+                && pane.terminal.parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
         })?;
         Some((
             pane.id,
             x.saturating_sub(pane.rect.x).saturating_add(1),
             y.saturating_sub(pane.rect.y).saturating_add(1),
-            pane.parser.screen().mouse_protocol_encoding(),
+            pane.terminal.parser.screen().mouse_protocol_encoding(),
         ))
     }
 
@@ -3833,7 +3832,7 @@ impl ServerState {
                 if let Some(mode) = pane.copy_mode.as_mut() {
                     let parser = source_parser
                         .as_deref_mut()
-                    .unwrap_or(&mut pane.parser);
+                    .unwrap_or(&mut pane.terminal.parser);
                     mode.mouse_position(parser, local_row, local_col, false, false);
                 }
             }
@@ -3891,7 +3890,7 @@ impl ServerState {
                 if let Some(mode) = pane.copy_mode.as_mut() {
                     let parser = source_parser
                         .as_deref_mut()
-                    .unwrap_or(&mut pane.parser);
+                    .unwrap_or(&mut pane.terminal.parser);
                     mode.mouse_position(parser, local_row, local_col, false, true);
                 }
             }
@@ -3917,7 +3916,7 @@ impl ServerState {
             if let Some(mode) = pane.copy_mode.as_mut() {
                 let parser = source_parser
                     .as_deref_mut()
-                    .unwrap_or(&mut pane.parser);
+                    .unwrap_or(&mut pane.terminal.parser);
                 if !motion && !release && pane_in_copy_mode {
                     mode.mouse_down_position(parser, local_row, local_col);
                 } else {
@@ -3982,16 +3981,17 @@ impl ServerState {
         if !in_scrollbar {
             return None;
         }
-        let mut parser =
-            replayed_copy_source_parser(pane, self.history_limit).unwrap_or_else(|| parser_for_pane(pane));
+        let source = replayed_copy_source_parser(pane, self.history_limit);
+        let parser = source.as_ref().unwrap_or(&pane.terminal.parser);
         if let Some(mode) = pane.copy_mode.as_ref() {
-            Some(mode.scrollbar_hit(&mut parser, local_row))
+            Some(mode.scrollbar_hit(parser, local_row))
         } else {
-            let (history, live) = history_rows(&mut parser);
+            let history = parser.screen().scrollback_len();
+            let rows = usize::from(parser.screen().size().0.get());
             Some(scrollbar_hit_for(
-                history.len().saturating_add(live.len()),
-                usize::from(parser.screen().size().0.get()),
-                history.len(),
+                history.saturating_add(rows),
+                rows,
+                history,
                 0,
                 local_row,
             ))
@@ -3999,15 +3999,14 @@ impl ServerState {
     }
 
     fn copy_mode_scrollbar_slider_offset(&self, pane: &Pane, row: usize) -> Option<usize> {
-        let mut parser =
-            replayed_copy_source_parser(pane, self.history_limit).unwrap_or_else(|| parser_for_pane(pane));
+        let source = replayed_copy_source_parser(pane, self.history_limit);
+        let parser = source.as_ref().unwrap_or(&pane.terminal.parser);
         if let Some(mode) = pane.copy_mode.as_ref() {
-            return mode.scrollbar_slider_offset(&mut parser, row);
+            return mode.scrollbar_slider_offset(parser, row);
         }
-        let (history, live) = history_rows(&mut parser);
-        let total_rows = history.len().saturating_add(live.len());
         let viewport_rows = usize::from(parser.screen().size().0.get()).max(1);
-        let max_scroll = total_rows.saturating_sub(viewport_rows);
+        let max_scroll = parser.screen().scrollback_len();
+        let total_rows = max_scroll.saturating_add(viewport_rows);
         let (slider_top, slider_rows) =
             scrollbar_geometry_for(total_rows, viewport_rows, max_scroll, 0);
         (row >= slider_top && row < slider_top.saturating_add(slider_rows))
@@ -4021,43 +4020,26 @@ impl ServerState {
         local_col: usize,
         button: u16,
     ) -> MouseContext {
-        let (line, separators) = if let Some(mode) = pane.copy_mode.as_ref() {
-            let mut parser =
-                replayed_copy_source_parser(pane, 10_000).unwrap_or_else(|| parser_for_pane(pane));
-            let (history, live) = history_rows(&mut parser);
-            let total_rows = history.len().saturating_add(live.len()).max(1);
-            let viewport_rows = usize::from(parser.screen().size().0.get()).max(1);
-            let viewport_start = total_rows
-                .saturating_sub(viewport_rows)
-                .saturating_sub(mode.scroll_position());
-            let line = history
-                .into_iter()
-                .chain(live)
-                .nth(viewport_start.saturating_add(local_row))
-                .unwrap_or_default();
-            (line, mode.word_separators().to_owned())
-        } else {
-            let line = pane
-                .parser
-                .screen()
-                .rows(0, pane.rect.cols)
-                .nth(local_row)
-                .unwrap_or_default();
-            (line, DEFAULT_WORD_SEPARATORS.to_owned())
-        };
-        let raw_output = pane
-            .copy_source
-            .as_ref()
-            .map_or(pane.raw_output.as_slice(), |source| {
-                source.raw_output.as_slice()
-            });
-        let hyperlink = mouse_hyperlink_at(raw_output, local_row, local_col, pane.rect);
+        let source = replayed_copy_source_parser(pane, self.history_limit);
+        let parser = source.as_ref().unwrap_or(&pane.terminal.parser);
+        let screen = parser.screen();
+        let (viewport_start, separators) = pane.copy_mode.as_ref().map_or(
+            (screen.scrollback_len(), DEFAULT_WORD_SEPARATORS),
+            |mode| (
+                screen.scrollback_len().saturating_sub(mode.position_limit(parser))
+                    + mode.viewport_start(parser),
+                mode.word_separators(),
+            ),
+        );
+        let row = viewport_start.saturating_add(local_row);
+        let line = screen.retained_row_text(row).unwrap_or_default();
+        let hyperlink = retained_hyperlink_at(screen, row, local_col);
         let word_column = display_column_to_char_index(&line, local_col);
         MouseContext {
             x: local_col,
             y: local_row,
             pane_id: pane.id,
-            word: mouse_word_at(&line, word_column, &separators),
+            word: mouse_word_at(&line, word_column, separators),
             line,
             hyperlink,
             button: (button & 0x03).saturating_add(1),
@@ -5603,11 +5585,11 @@ impl ServerState {
             .and_then(|source_id| {
                 self.find_pane(source_id).map(|pane| CopySource {
                     raw_output: if pane.raw_output.is_empty() {
-                        pane.parser.screen().contents().into_bytes()
+                        pane.terminal.parser.screen().contents().into_bytes()
                     } else {
                         pane.raw_output.clone()
                     },
-                    history_floor: pane.history_floor,
+                    history_floor: pane.terminal.history_floor,
                     parser: None,
                 })
             });
@@ -5653,7 +5635,7 @@ impl ServerState {
                 hide_position,
                 wrap_search,
                 word_separators: &word_separators,
-                history_floor: pane.history_floor,
+                history_floor: pane.terminal.history_floor,
             },
             &prompt_history,
             source_snapshot,
@@ -5667,7 +5649,7 @@ impl ServerState {
             if let Some(mode) = pane.copy_mode.as_mut() {
                 let parser = source_parser
                     .as_deref_mut()
-                    .unwrap_or(&mut pane.parser);
+                    .unwrap_or(&mut pane.terminal.parser);
                 let _ = mode.execute(parser, CopyAction::PageUp, 1);
             }
         }
@@ -6290,7 +6272,7 @@ impl ServerState {
             let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
             let parser = source_parser
                 .as_deref_mut()
-                    .unwrap_or(&mut pane.parser);
+                    .unwrap_or(&mut pane.terminal.parser);
             let action_result = mode.execute(parser, action, repeat);
             pane.copy_prompt_history = mode.prompt_history().to_vec();
             let result = action_result.copied;
@@ -6300,12 +6282,8 @@ impl ServerState {
             let buffer_prefix = action_result.buffer_prefix;
             let set_paste = action_result.set_paste;
             let set_clipboard = action_result.set_clipboard;
-            let refresh_now = action_result.refresh_now;
-            let live_raw_output = refresh_now
-                .then(|| (!source_active).then(|| pane.raw_output.clone()))
-                .flatten();
-            if let Some(raw_output) = live_raw_output.as_deref() {
-                mode.refresh_now(parser, raw_output);
+            if action_result.refresh_now && !source_active {
+                mode.refresh_now(parser);
             }
             if action_result.exit {
                 parser.screen_mut().set_scrollback(0);
@@ -6640,7 +6618,7 @@ impl ServerState {
         }
         let pane_paste = self
             .find_pane(pane_id)
-            .is_some_and(|pane| pane.parser.screen().bracketed_paste());
+            .is_some_and(|pane| pane.terminal.parser.screen().bracketed_paste());
         if bracketed && pane_paste {
             let mut wrapped = Vec::with_capacity(data.len() + 16);
             wrapped.extend_from_slice(b"\x1b[200~");
@@ -7567,7 +7545,7 @@ impl ServerState {
             .and_then(|client| client.focused_pane)
             && self
                 .find_pane(pane_id)
-                .is_some_and(|pane| pane.output_state.focus_events())
+                .is_some_and(|pane| pane.terminal.output_state.focus_events())
         {
             self.write_pane(pane_id, b"\x1b[O");
         }
@@ -9050,12 +9028,10 @@ impl ServerState {
             pane.pty.kill();
         }
         pane.pty = pty;
-        pane.parser = Parser::new(NonZeroU16::new(size.rows()).unwrap(), NonZeroU16::new(size.cols()).unwrap(), self.history_limit);
-        pane.output_state = terminal::OutputState::default();
+        pane.terminal = terminal::PaneTerminal::new(size, self.history_limit);
         pane.copy_mode = None;
         pane.copy_source = None;
         pane.raw_output.clear();
-        pane.history_floor = 0;
         pane.dead = false;
         pane.command = if empty {
             String::new()
@@ -9231,11 +9207,11 @@ impl ServerState {
         let pane = self
             .find_pane_mut(pane_id)
             .ok_or_else(|| "target pane no longer exists".to_owned())?;
-        let (mut history, live) = history_rows(&mut pane.parser);
-        let floor = pane.history_floor.min(history.len());
-        history.drain(..floor);
-        let base = history.len();
-        let live_rows = live.len();
+        let screen = pane.terminal.parser.screen();
+        let stored = screen.scrollback_len();
+        let floor = pane.terminal.history_floor.min(stored);
+        let base = stored - floor;
+        let live_rows = usize::from(screen.size().0.get());
         let total_rows = base.saturating_add(live_rows);
         let first = start.map_or(
             base,
@@ -9270,26 +9246,15 @@ impl ServerState {
             };
             let mut style = CaptureStyle::default();
             for index in 0..count {
-                let absolute = first + index;
-                let raw_row = escape
-                    .then(|| raw_hyperlink_row(&pane.raw_output, absolute))
-                    .flatten();
-                let (text, wrapped) = match raw_row {
-                    Some(text) => (text, false),
-                    None => {
-                        let row = capture_row(&mut pane.parser, base, absolute, format, &mut style);
-                        (row.text, row.wrapped)
-                    }
-                };
-                output.extend_from_slice(&text);
-                if index + 1 < count && !(join && wrapped) {
+                let row = capture_row(screen, floor + first + index, format, &mut style);
+                output.extend_from_slice(&row.text);
+                if index + 1 < count && !(join && row.wrapped) {
                     output.push(b'\n');
                 }
             }
         } else {
-            let lines = history.into_iter().chain(live).collect::<Vec<_>>();
             for index in 0..count {
-                let line = &lines[first + index];
+                let line = screen.retained_row_text(floor + first + index).unwrap_or_default();
                 output.extend_from_slice(line.trim_end_matches(' ').as_bytes());
                 if index + 1 < count {
                     output.push(b'\n');
@@ -10057,16 +10022,6 @@ fn mouse_binding_name(button: u16, release: bool, click_count: u8) -> Option<Str
     }
 }
 
-fn parser_for_pane(pane: &Pane) -> Parser {
-    let mut parser = Parser::new(NonZeroU16::new(pane.rect.rows.max(1)).unwrap(), NonZeroU16::new(pane.rect.cols.max(1)).unwrap(), 10_000);
-    if pane.raw_output.is_empty() {
-        parser.process(pane.parser.screen().contents().as_bytes());
-    } else {
-        terminal::replay(&mut parser, &pane.raw_output);
-    }
-    parser
-}
-
 #[derive(Clone, Debug)]
 struct DecodedKey {
     bytes: Vec<u8>,
@@ -10295,7 +10250,7 @@ fn encode_key_for_pane(key: &DecodedKey, pane: &Pane, extended: bool, format: &s
     } else {
         key.bytes.clone()
     };
-    normalize_application_arrows(&mut bytes, pane.parser.screen().application_cursor());
+    normalize_application_arrows(&mut bytes, pane.terminal.parser.screen().application_cursor());
     bytes
 }
 
@@ -10412,160 +10367,19 @@ fn mouse_word_at(line: &str, column: usize, separators: &str) -> String {
     characters[start..end].iter().collect()
 }
 
-fn mouse_hyperlink_at(output: &[u8], target_row: usize, target_col: usize, rect: Rect) -> String {
-    let cols = usize::from(rect.cols.max(1));
-    let rows = usize::from(rect.rows.max(1));
-    let mut row = 0usize;
-    let mut col = 0usize;
-    let mut hyperlink = String::new();
-    let mut index = 0usize;
-    while index < output.len() {
-        if output[index] == 0x1b
-            && output.get(index + 1) == Some(&b']')
-            && let Some((end, body)) = parse_osc_sequence(&output[index..])
-        {
-            if let Some(uri) = body
-                .strip_prefix("8;")
-                .and_then(|value| value.split_once(';').map(|(_, uri)| uri.to_owned()))
-            {
-                hyperlink = uri;
-            }
-            index += end;
-            continue;
-        }
-        if output[index] == 0x1b
-            && output.get(index + 1) == Some(&b'[')
-            && let Some((end, body, final_byte)) = parse_csi_sequence(&output[index..])
-        {
-            apply_mouse_csi(&mut row, &mut col, body, final_byte, rows, cols);
-            index += end;
-            continue;
-        }
-        let byte = output[index];
-        match byte {
-            13 => col = 0,
-            10 => {
-                row = row.saturating_add(1).min(rows.saturating_sub(1));
-                col = 0;
-            }
-            8 => col = col.saturating_sub(1),
-            9 => col = ((col / 8).saturating_add(1)).saturating_mul(8).min(cols),
-            0x20..=0x7e | 0xc0..=0xff => {
-                let character = std::str::from_utf8(&output[index..])
-                    .ok()
-                    .and_then(|value| value.chars().next());
-                let Some(character) = character else {
-                    index += 1;
-                    continue;
-                };
-                let width = if crate::cells::is_wide(character) {
-                    2
-                } else {
-                    1
-                };
-                if row == target_row && target_col >= col && target_col < col.saturating_add(width)
-                {
-                    return hyperlink;
-                }
-                col = col.saturating_add(width);
-                if col >= cols {
-                    row = row.saturating_add(1).min(rows.saturating_sub(1));
-                    col = 0;
-                }
-                index += character.len_utf8();
-                continue;
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    String::new()
-}
-
-fn parse_osc_sequence(bytes: &[u8]) -> Option<(usize, String)> {
-    if bytes.len() < 2 || bytes[0] != 0x1b || bytes[1] != b']' {
-        return None;
-    }
-    let mut index = 2;
-    while index < bytes.len() {
-        if bytes[index] == 0x07 {
-            return Some((
-                index + 1,
-                String::from_utf8_lossy(&bytes[2..index]).into_owned(),
-            ));
-        }
-        if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&92) {
-            return Some((
-                index + 2,
-                String::from_utf8_lossy(&bytes[2..index]).into_owned(),
-            ));
-        }
-        index += 1;
-    }
-    None
-}
-
-fn parse_csi_sequence(bytes: &[u8]) -> Option<(usize, &str, u8)> {
-    if bytes.len() < 2 || bytes[0] != 0x1b || bytes[1] != b'[' {
-        return None;
-    }
-    let final_index = bytes[2..]
-        .iter()
-        .position(|byte| (0x40..=0x7e).contains(byte))?
-        + 2;
-    let body = std::str::from_utf8(&bytes[2..final_index]).ok()?;
-    Some((final_index + 1, body, bytes[final_index]))
-}
-
-fn apply_mouse_csi(
-    row: &mut usize,
-    col: &mut usize,
-    body: &str,
-    final_byte: u8,
-    rows: usize,
-    cols: usize,
-) {
-    let values = body
-        .trim_start_matches(['?', '>', '<'])
-        .split(';')
-        .filter_map(|value| value.parse::<usize>().ok())
-        .collect::<Vec<_>>();
-    let first = values
-        .first()
-        .copied()
-        .filter(|value| *value > 0)
-        .unwrap_or(1);
-    match final_byte {
-        b'H' | b'f' => {
-            *row = values
-                .first()
-                .copied()
-                .unwrap_or(1)
-                .saturating_sub(1)
-                .min(rows.saturating_sub(1));
-            *col = values
-                .get(1)
-                .copied()
-                .unwrap_or(1)
-                .saturating_sub(1)
-                .min(cols);
-        }
-        b'G' | 96 => *col = first.saturating_sub(1).min(cols),
-        b'd' => *row = first.saturating_sub(1).min(rows.saturating_sub(1)),
-        b'A' => *row = row.saturating_sub(first),
-        b'B' => *row = row.saturating_add(first).min(rows.saturating_sub(1)),
-        b'C' | b'a' => *col = col.saturating_add(first).min(cols),
-        b'D' => *col = col.saturating_sub(first),
-        b'E' => {
-            *row = row.saturating_add(first).min(rows.saturating_sub(1));
-            *col = 0;
-        }
-        b'F' => {
-            *row = row.saturating_sub(first);
-            *col = 0;
-        }
-        _ => {}
-    }
+fn retained_hyperlink_at(screen: &vt100::Screen, row: usize, column: usize) -> String {
+    let Some(row) = screen.retained_row(row) else {
+        return String::new();
+    };
+    let Some(cell) = row.cells.get(column) else {
+        return String::new();
+    };
+    let column = column - usize::from(cell.is_wide_continuation() && column > 0);
+    row.hyperlinks
+        .binary_search_by_key(&column, |&(col, _)| usize::from(col))
+        .ok()
+        .and_then(|index| row.hyperlinks[index].1.split_once(';'))
+        .map_or_else(String::new, |(_, uri)| uri.to_owned())
 }
 
 fn previous_utf8_boundary(bytes: &[u8], cursor: usize) -> usize {
@@ -10828,12 +10642,11 @@ fn pane_scrollbar_layout(
         return None;
     }
 
-    let mut parser =
-        replayed_copy_source_parser(pane, history_limit).unwrap_or_else(|| parser_for_pane(pane));
-    let (history, live) = history_rows(&mut parser);
-    let total_rows = history.len().saturating_add(live.len());
+    let source = replayed_copy_source_parser(pane, history_limit);
+    let parser = source.as_ref().unwrap_or(&pane.terminal.parser);
     let viewport_rows = usize::from(parser.screen().size().0.get()).max(1);
-    let max_scroll = total_rows.saturating_sub(viewport_rows);
+    let max_scroll = parser.screen().scrollback_len();
+    let total_rows = max_scroll.saturating_add(viewport_rows);
     if max_scroll == 0 {
         return None;
     }
@@ -11640,18 +11453,6 @@ fn render_list_mode_overlay(
     }
 }
 
-fn raw_hyperlink_row(raw_output: &[u8], target_row: usize) -> Option<Vec<u8>> {
-    // vt100 intentionally drops OSC 8 while retaining the displayed cells.
-    // For direct PTY rows, the retained stream is therefore the only source
-    // that can reproduce the hyperlink controls. Rows without OSC 8 continue
-    // through the normal attribute-aware formatter above.
-    raw_output
-        .split(|byte| *byte == b'\n')
-        .nth(target_row)
-        .filter(|row| row.windows(4).any(|window| window == b"\x1b]8;"))
-        .map(|row| row.strip_suffix(b"\r").unwrap_or(row).to_vec())
-}
-
 fn execute_request(
     state: &mut ServerState,
     shared: &SharedState,
@@ -11922,23 +11723,11 @@ fn execute_request_inner(
         ),
         Request::ClearHistory { target } => {
             let (_, _, pane_id) = state.resolve_pane_target(target.as_deref())?;
-            let history_limit = state.history_limit;
             let pane = state
                 .find_pane_mut(pane_id)
                 .ok_or_else(|| "target pane no longer exists".to_owned())?;
-            let saved_scrollback = pane.parser.screen().scrollback();
-            pane.parser.screen_mut().set_scrollback(usize::MAX);
-            pane.history_floor = pane.parser.screen().scrollback();
-            pane.parser.screen_mut().set_scrollback(saved_scrollback);
-            pane.parser.screen_mut().set_scrollback(0);
-            // Keep a replayable checkpoint instead of leaving raw_output empty:
-            // later copy/format paths must reconstruct the same visible state
-            // (including cursor and terminal modes) as the live parser.
+            pane.terminal.apply_control(terminal::TerminalControl::ClearHistory);
             checkpoint_raw_output(pane);
-            let (rows, cols) = pane.parser.screen().size();
-            let mut parser = Parser::new(rows, cols, history_limit);
-            terminal::replay(&mut parser, &pane.raw_output);
-            pane.parser = parser;
             pane.copy_mode = None;
             pane.copy_source = None;
             Ok(String::new())
@@ -11955,8 +11744,7 @@ fn execute_request_inner(
             if reset && let Some(pane) = state.find_pane_mut(pane_id) {
                 pane.copy_mode = None;
                 pane.copy_source = None;
-                pane.output_state = terminal::OutputState::default();
-                pane.parser.process(b"\x1bc");
+                pane.terminal.apply_control(terminal::TerminalControl::Reset);
             }
             state.write_pane(pane_id, &bytes);
             Ok(String::new())
@@ -12340,30 +12128,18 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, mut reader:
                                 .flat_map(|window| &mut window.panes)
                                 .filter(|pane| pane.pty.pid() == pid)
                             {
-                                let focus_requested = pane.output_state.focus_events();
-                                pane.output_state
-                                    .process(&mut pane.parser, &buffer[..length]);
-                                focus_changed |= focus_requested != pane.output_state.focus_events();
+                                let focus_requested = pane.terminal.output_state.focus_events();
+                                pane.terminal.feed(&buffer[..length]);
+                                focus_changed |= focus_requested != pane.terminal.output_state.focus_events();
                                 retain_raw_output(pane, &buffer[..length], history_limit);
-                                // OSC 2/7 metadata is emitted near the live
-                                // cursor. Scanning the complete retained
-                                // history for every PTY read made sustained
-                                // output quadratic and blocked rendering on
-                                // the global state lock. A bounded tail still
-                                // covers sequences split across reads while
-                                // keeping this path O(read size).
-                                let metadata_start = pane
-                                    .raw_output
-                                    .len()
-                                    .saturating_sub(TERMINAL_METADATA_SCAN_LIMIT);
-                                let metadata = &pane.raw_output[metadata_start..];
-                                if let Some(path) = terminal_path(metadata) {
+                                let metadata = pane.terminal.output_state.take_metadata();
+                                if let Some(path) = metadata.path {
                                     pane.current_path = Some(path);
                                 }
-                                let title = terminal_title(metadata);
-                                audible_bell |= pane.output_state.take_audible_bell();
+                                let title = metadata.title;
+                                audible_bell |= pane.terminal.output_state.take_audible_bell();
                                 redraws_chrome |= title.is_some() || pane.copy_mode.is_some();
-                                let replies = pane.output_state.take_query_replies();
+                                let replies = pane.terminal.output_state.take_query_replies();
                                 if !replies.is_empty() {
                                     pane.pty.write_query_reply(&replies);
                                 }
@@ -12372,11 +12148,10 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, mut reader:
                                         .copy_mode
                                         .as_ref()
                                         .is_some_and(CopyModeState::refresh_active);
-                                if refresh_live {
-                                    let raw_output = pane.raw_output.clone();
-                                    if let Some(mode) = pane.copy_mode.as_mut() {
-                                        mode.refresh_live(&mut pane.parser, &raw_output);
-                                    }
+                                if refresh_live
+                                    && let Some(mode) = pane.copy_mode.as_mut()
+                                {
+                                    mode.refresh_live(&mut pane.terminal.parser);
                                 }
                                 if let Some(title) = title {
                                     pane.title = title;
@@ -12482,7 +12257,6 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, mut reader:
 
 const RAW_OUTPUT_MIN_BUDGET: usize = 1 << 20;
 const RAW_OUTPUT_MAX_BUDGET: usize = 32 << 20;
-const TERMINAL_METADATA_SCAN_LIMIT: usize = 4096;
 
 fn raw_output_budget(cols: u16, history_limit: usize) -> usize {
     history_limit
@@ -12492,7 +12266,7 @@ fn raw_output_budget(cols: u16, history_limit: usize) -> usize {
 
 fn retain_raw_output(pane: &mut Pane, bytes: &[u8], history_limit: usize) {
     pane.raw_output.extend_from_slice(bytes);
-    let (_, cols) = pane.parser.screen().size();
+    let (_, cols) = pane.terminal.parser.screen().size();
     if pane.raw_output.len() > raw_output_budget(cols.get(), history_limit) {
         checkpoint_raw_output(pane);
     }
@@ -12500,18 +12274,18 @@ fn retain_raw_output(pane: &mut Pane, bytes: &[u8], history_limit: usize) {
 
 fn checkpoint_raw_output(pane: &mut Pane) {
     let (rows, alternate) = {
-        let screen = pane.parser.screen();
+        let screen = pane.terminal.parser.screen();
         let (rows, _) = screen.size();
         (rows, screen.alternate_screen())
     };
-    let wrap = pane.output_state.wrap_enabled();
-    let pending = pane.output_state.pending().to_vec();
+    let wrap = pane.terminal.output_state.wrap_enabled();
+    let pending = pane.terminal.output_state.pending().to_vec();
     let mut checkpoint = Vec::new();
     let mut history = if alternate {
         Vec::new()
     } else {
-        let (mut history, _) = history_rows(&mut pane.parser);
-        let floor = pane.history_floor.min(history.len());
+        let (mut history, _) = history_rows(&mut pane.terminal.parser);
+        let floor = pane.terminal.history_floor.min(history.len());
         history.drain(..floor);
         history
     };
@@ -12536,88 +12310,18 @@ fn checkpoint_raw_output(pane: &mut Pane) {
     if alternate {
         checkpoint.extend_from_slice(b"\x1b[?1049h");
     }
-    let screen = pane.parser.screen();
+    let screen = pane.terminal.parser.screen();
     checkpoint.extend_from_slice(screen.state_formatted().as_bytes());
     checkpoint.extend_from_slice(screen.cursor_state_formatted().as_bytes());
-    if pane.output_state.focus_events() {
+    if pane.terminal.output_state.focus_events() {
         checkpoint.extend_from_slice(b"\x1b[?1004h");
     }
-    if pane.output_state.extended_keys() {
+    if pane.terminal.output_state.extended_keys() {
         checkpoint.extend_from_slice(b"\x1b[>4;2m");
     }
     checkpoint.extend_from_slice(&pending);
     pane.raw_output = checkpoint;
-    pane.history_floor = 0;
-}
-
-/// Extract the most recent OSC 2 title from the bytes retained for a pane.
-/// `vt100` consumes the title internally but does not expose it in the 0.16
-/// screen API, so keeping this tiny decoder at the PTY boundary lets format
-/// variables observe title changes without introducing another terminal crate.
-fn terminal_title(output: &[u8]) -> Option<String> {
-    let marker = b"\x1b]2;";
-    let start = output
-        .windows(marker.len())
-        .rposition(|window| window == marker)?;
-    let value = &output[start + marker.len()..];
-    let end = value
-        .iter()
-        .position(|byte| *byte == 0x07)
-        .or_else(|| value.windows(2).position(|window| window == b"\x1b\\"))?;
-    String::from_utf8(value[..end].to_vec()).ok()
-}
-
-/// Extract the most recent OSC 7 directory report. OSC 7 is the portable
-/// shell/editor boundary for `pane_current_path`; unlike inspecting a child
-/// process's cwd it works on both macOS and Linux and survives shell changes
-/// after the pane was created.
-fn terminal_path(output: &[u8]) -> Option<String> {
-    let marker = b"\x1b]7;";
-    let start = output
-        .windows(marker.len())
-        .rposition(|window| window == marker)?;
-    let value = &output[start + marker.len()..];
-    let end = value
-        .iter()
-        .position(|byte| *byte == 0x07)
-        .or_else(|| value.windows(2).position(|window| window == b"\x1b\\"))?;
-    let value = std::str::from_utf8(&value[..end]).ok()?;
-    let path = if let Some(rest) = value.strip_prefix("file://") {
-        if rest.starts_with('/') {
-            rest.to_owned()
-        } else {
-            rest.split_once('/')
-                .map(|(_, path)| format!("/{path}"))
-                .unwrap_or_else(|| rest.to_owned())
-        }
-    } else {
-        value.to_owned()
-    };
-    percent_decode_path(&path)
-}
-
-fn percent_decode_path(value: &str) -> Option<String> {
-    let mut bytes = Vec::with_capacity(value.len());
-    let mut characters = value.bytes();
-    while let Some(byte) = characters.next() {
-        if byte == b'%' {
-            let high = hex_digit(characters.next()?)?;
-            let low = hex_digit(characters.next()?)?;
-            bytes.push(high * 16 + low);
-        } else {
-            bytes.push(byte);
-        }
-    }
-    String::from_utf8(bytes).ok()
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    pane.terminal.history_floor = 0;
 }
 
 fn unix_time() -> i64 {
@@ -14193,17 +13897,11 @@ fn format_searches_content(format: &str, options: &HashMap<String, String>) -> b
 }
 
 fn pane_content_for_format(pane: &Pane) -> String {
-    if pane.raw_output.is_empty() {
-        return pane.parser.screen().contents();
-    }
-    let mut parser = Parser::new(NonZeroU16::new(pane.rect.rows.max(1)).unwrap(), NonZeroU16::new(pane.rect.cols.max(1)).unwrap(), 10_000);
-    terminal::replay(&mut parser, &pane.raw_output);
-    let (mut history, live) = history_rows(&mut parser);
-    let floor = pane.history_floor.min(history.len());
-    history.drain(..floor);
-    history
-        .into_iter()
-        .chain(live)
+    let screen = pane.terminal.parser.screen();
+    let floor = pane.terminal.history_floor.min(screen.scrollback_len());
+    let len = screen.scrollback_len() + usize::from(screen.size().0.get());
+    (floor..len)
+        .filter_map(|row| screen.retained_row_text(row))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -14414,34 +14112,20 @@ fn format_pane(options: FormatPaneOptions<'_>) -> String {
     } else {
         mode.map(CopyModeState::pane_mode).unwrap_or("")
     };
-    let (cursor_y, cursor_x) = pane.parser.screen().cursor_position();
+    let (cursor_y, cursor_x) = pane.terminal.parser.screen().cursor_position();
     let (copy_cursor_word, copy_cursor_line, copy_cursor_hyperlink) = mode.map_or_else(
         || (String::new(), String::new(), String::new()),
         |mode| {
-            // `format_pane` is also used by immutable display/list requests,
-            // while copy-mode's history helpers temporarily move a parser's
-            // scrollback viewport. Rebuild a private parser from the retained
-            // PTY stream so format expansion cannot mutate the live pane.
-            let mut parser = replayed_copy_source_parser(pane, 10_000).unwrap_or_else(|| {
-                let mut parser = Parser::new(NonZeroU16::new(pane.rect.rows.max(1)).unwrap(), NonZeroU16::new(pane.rect.cols.max(1)).unwrap(), 10_000);
-                if pane.raw_output.is_empty() {
-                    parser.process(pane.parser.screen().contents().as_bytes());
-                } else {
-                    terminal::replay(&mut parser, &pane.raw_output);
-                }
-                parser
-            });
-            let raw_output = pane
-                .copy_source
-                .as_ref()
-                .map_or(pane.raw_output.as_slice(), |source| {
-                    source.raw_output.as_slice()
-                });
-            let (viewport_row, viewport_col) = mode.cursor_viewport(&parser);
+            let source = replayed_copy_source_parser(pane, 10_000);
+            let parser = source.as_ref().unwrap_or(&pane.terminal.parser);
+            let (viewport_row, viewport_col) = mode.cursor_viewport(parser);
+            let screen = parser.screen();
+            let floor = screen.scrollback_len().saturating_sub(mode.position_limit(parser));
+            let row = floor + mode.viewport_start(parser) + viewport_row;
             (
-                mode.cursor_word(&mut parser),
-                mode.cursor_line(&mut parser),
-                mouse_hyperlink_at(raw_output, viewport_row, viewport_col, pane.rect),
+                mode.cursor_word(parser),
+                mode.cursor_line(parser),
+                retained_hyperlink_at(screen, row, viewport_col),
             )
         },
     );
@@ -15331,7 +15015,7 @@ fn copy_input_actions(
                     let mut source_parser = copy_source_parser(&mut pane.copy_source, pane.rect, history_limit);
                     let parser = source_parser
                         .as_deref_mut()
-                    .unwrap_or(&mut pane.parser);
+                    .unwrap_or(&mut pane.terminal.parser);
                     pane.copy_mode
                         .as_ref()
                         .map_or_else(String::new, |mode| mode.cursor_word(parser))
@@ -15669,7 +15353,7 @@ mod tests {
     fn successive_attach_deltas_update_links_chrome_modes_and_size() {
         let mut fixture = RenderBenchmark::new(40, 8, 2);
         let state = &mut fixture.state;
-        state.sessions[0].windows[0].panes[0].parser.process(
+        state.sessions[0].windows[0].panes[0].terminal.parser.process(
             b"\x1b[H\x1b]8;id=a;https://a.test\x07A\x1b]8;;\x07Z",
         );
         let mut screen = Parser::new(NonZeroU16::new(8).unwrap(), NonZeroU16::new(40).unwrap(), 0);
@@ -15682,13 +15366,13 @@ mod tests {
 
         let state = &mut fixture.state;
         state.last_message = Some("message overlay".to_owned());
-        state.sessions[0].windows[0].panes[0].parser.process(
+        state.sessions[0].windows[0].panes[0].terminal.parser.process(
             b"\x1b[H\x1b]8;id=b;https://b.test\x07A\x1b]8;;\x07",
         );
         let window = &mut state.sessions[0].windows[0];
         let active = window.active_pane;
         window.panes.iter_mut().find(|pane| pane.id == active).unwrap()
-            .parser.process(b"\x1b[?1h");
+            .terminal.parser.process(b"\x1b[?1h");
         state.mark_render_dirty();
         let delta = fixture.render_delta_frame();
         assert!(!delta.windows(4).any(|bytes| bytes == b"\x1b[2J"));
@@ -15714,7 +15398,7 @@ mod tests {
     fn copy_highlights_the_selected_character_after_a_combining_mark() {
         let mut fixture = RenderBenchmark::new(40, 8, 1);
         let pane = &mut fixture.state.sessions[0].windows[0].panes[0];
-        pane.parser.process("\x1b[He\u{301}BC\x1b[1;4H".as_bytes());
+        pane.terminal.parser.process("\x1b[He\u{301}BC\x1b[1;4H".as_bytes());
         let pane_id = pane.id;
         fixture.state.enter_copy_mode(Some("render-benchmark"), None, false, false, false).unwrap();
         for action in [
@@ -15754,14 +15438,23 @@ mod tests {
 
     #[test]
     fn terminal_path_decodes_osc7_uri_forms_headlessly() {
+        let mut terminal = terminal::PaneTerminal::new(Size::new(24, 4), 10);
+        terminal.feed(b"\x1b]7;file://localhost/tmp/a%");
+        assert_eq!(terminal.output_state.take_metadata().path, None);
+        terminal.feed(b"20b\x07\x1b]2;title\x1b");
         assert_eq!(
-            terminal_path(b"\x1b]7;file://localhost/tmp/a%20b\x07"),
+            terminal.output_state.take_metadata().path,
             Some("/tmp/a b".to_owned())
         );
+        terminal.feed(b"\\\x1b]7;file:///Users/example\x1b\\");
+        let metadata = terminal.output_state.take_metadata();
         assert_eq!(
-            terminal_path(b"\x1b]7;file:///Users/example\x1b\\"),
+            metadata.path,
             Some("/Users/example".to_owned())
         );
+        assert_eq!(metadata.title.as_deref(), Some("title"));
+        terminal.feed(b"plain output");
+        assert_eq!(terminal.output_state.take_metadata().title, None);
     }
 
     fn tree_entry_session_names(state: &ServerState, client_id: u64) -> Vec<&str> {
@@ -16222,12 +15915,12 @@ mod tests {
         state
             .find_pane_mut(left)
             .expect("left render pane")
-            .parser
+            .terminal.parser
             .process("\x1b[1;42;31mR界e\u{301}".as_bytes());
         state
             .find_pane_mut(right)
             .expect("right render pane")
-            .parser
+            .terminal.parser
             .process(b"B");
         let session_id = state.sessions[0].id;
         let rendered = state
@@ -16304,7 +15997,7 @@ mod tests {
         state
             .find_pane_mut(pane)
             .expect("render cursor pane")
-            .parser
+            .terminal.parser
             .process(b"shell$ ");
 
         let session_id = state.sessions[0].id;
@@ -16473,7 +16166,7 @@ mod tests {
         state
             .find_pane_mut(right_pane)
             .expect("right mouse pane")
-            .parser
+            .terminal.parser
             .process(b"\x1b[?1000h\x1b[?1006h");
         let session_id = state.sessions[0].id;
         assert_eq!(
@@ -16536,7 +16229,7 @@ mod tests {
         state
             .find_pane_mut(right_pane)
             .expect("right application mouse pane")
-            .parser
+            .terminal.parser
             .process(b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h");
         let session_id = state.sessions[0].id;
 
@@ -16581,7 +16274,7 @@ mod tests {
         let pane = &state.sessions[0].windows[0].panes[0];
         assert_eq!(pane.rect.y, 0);
         assert_eq!(pane.rect.rows, 5);
-        assert_eq!(pane.parser.screen().size(), (NonZeroU16::new(5).unwrap(), NonZeroU16::new(20).unwrap()));
+        assert_eq!(pane.terminal.parser.screen().size(), (NonZeroU16::new(5).unwrap(), NonZeroU16::new(20).unwrap()));
 
         state
             .set_global_option("status-position", "top")
@@ -16589,7 +16282,7 @@ mod tests {
         let pane = &state.sessions[0].windows[0].panes[0];
         assert_eq!(pane.rect.y, 1);
         assert_eq!(pane.rect.rows, 5);
-        assert_eq!(pane.parser.screen().size(), (NonZeroU16::new(5).unwrap(), NonZeroU16::new(20).unwrap()));
+        assert_eq!(pane.terminal.parser.screen().size(), (NonZeroU16::new(5).unwrap(), NonZeroU16::new(20).unwrap()));
 
         state
             .set_global_option("status", "off")
@@ -16597,7 +16290,7 @@ mod tests {
         let pane = &state.sessions[0].windows[0].panes[0];
         assert_eq!(pane.rect.y, 0);
         assert_eq!(pane.rect.rows, 6);
-        assert_eq!(pane.parser.screen().size(), (NonZeroU16::new(6).unwrap(), NonZeroU16::new(20).unwrap()));
+        assert_eq!(pane.terminal.parser.screen().size(), (NonZeroU16::new(6).unwrap(), NonZeroU16::new(20).unwrap()));
     }
 
     #[test]
@@ -16832,7 +16525,7 @@ mod tests {
             .panes
             .first_mut()
             .expect("render pane");
-        pane.parser.process(b"one\ntwo\nthree\nfour\n");
+        pane.terminal.parser.process(b"one\ntwo\nthree\nfour\n");
         pane.raw_output = b"one\ntwo\nthree\nfour\n".to_vec();
         state
             .enter_copy_mode(Some("render-copy"), None, false, false,  false)
@@ -16911,7 +16604,7 @@ mod tests {
             "FILLER-05\r\n",
         );
         let pane = state.find_pane_mut(pane_id).expect("redraw pane");
-        pane.parser.process(output.as_bytes());
+        pane.terminal.parser.process(output.as_bytes());
         pane.raw_output = output.as_bytes().to_vec();
         let session_id = state.sessions[0].id;
         state
@@ -16998,9 +16691,9 @@ mod tests {
         let panes = &mut state.sessions[0].windows[0].panes;
         let source_id = panes[0].id;
         let target_id = panes[1].id;
-        panes[0].parser.process(b"SOURCE LINE\n");
+        panes[0].terminal.parser.process(b"SOURCE LINE\n");
         panes[0].raw_output = b"SOURCE LINE\n".to_vec();
-        panes[1].parser.process(b"TARGET LINE\n");
+        panes[1].terminal.parser.process(b"TARGET LINE\n");
         panes[1].raw_output = b"TARGET LINE\n".to_vec();
 
         state
@@ -17065,7 +16758,7 @@ mod tests {
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("copy format pane");
         let output = b"\x1b]8;;https://example.com\x1b\\alpha beta\x1b]8;;\x1b\\\nsecond line\n";
-        pane.parser.process(output);
+        pane.terminal.parser.process(output);
         pane.raw_output = output.to_vec();
         state
             .enter_copy_mode(Some("copy-format"), None, false, false,  false)
@@ -17108,7 +16801,7 @@ mod tests {
         let session_id = state.sessions[0].id;
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("line number pane");
-        pane.parser.process(b"zero\none\ntwo\nthree\n");
+        pane.terminal.parser.process(b"zero\none\ntwo\nthree\n");
         pane.raw_output = b"zero\none\ntwo\nthree\n".to_vec();
 
         state
@@ -17242,7 +16935,7 @@ mod tests {
             .expect("create clipboard session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("clipboard pane");
-        pane.parser.process(b"copy me\n");
+        pane.terminal.parser.process(b"copy me\n");
         pane.raw_output = b"copy me\n".to_vec();
         state
             .enter_copy_mode(Some("clipboard"), None, false, false,  false)
@@ -17302,7 +16995,7 @@ mod tests {
             .expect("create clipboard flag session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("clipboard flag pane");
-        pane.parser.process(b"copy me without clipboard\n");
+        pane.terminal.parser.process(b"copy me without clipboard\n");
         pane.raw_output = b"copy me without clipboard\n".to_vec();
         state
             .enter_copy_mode(Some("clipboard-flag"), None, false, false,  false)
@@ -17354,7 +17047,7 @@ mod tests {
             .expect("create copy refresh session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("copy refresh pane");
-        pane.parser.process(b"refresh me\n");
+        pane.terminal.parser.process(b"refresh me\n");
         pane.raw_output = b"refresh me\n".to_vec();
         state
             .enter_copy_mode(Some("copy-refresh"), None, false, false,  false)
@@ -17417,7 +17110,7 @@ mod tests {
             .expect("create refresh-now session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("refresh-now pane");
-        pane.parser.process(b"first\nsecond\n");
+        pane.terminal.parser.process(b"first\nsecond\n");
         pane.raw_output = b"first\nsecond\n".to_vec();
         state
             .enter_copy_mode(Some("copy-refresh-now"), None, false, false,  false)
@@ -17431,7 +17124,7 @@ mod tests {
         let pane = state
             .find_pane_mut(pane_id)
             .expect("refresh-from-pane output pane");
-        pane.parser.process(b"third\n");
+        pane.terminal.parser.process(b"third\n");
         pane.raw_output.extend_from_slice(b"third\n");
         state
             .execute_copy_action(pane_id, CopyAction::RefreshFromPane, 1)
@@ -18140,7 +17833,7 @@ bind -T copy-mode C-a send -X end-of-line
             .expect("create copy key table session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("copy key table pane");
-        pane.parser.process(b"alpha\n");
+        pane.terminal.parser.process(b"alpha\n");
         pane.raw_output = b"alpha\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("copy-key-table"), Size::new(40, 8))
@@ -18188,7 +17881,7 @@ bind -T copy-mode C-a send -X end-of-line
             .expect("create copy prompt edit session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("copy prompt edit pane");
-        pane.parser.process(b"alpha beta\n");
+        pane.terminal.parser.process(b"alpha beta\n");
         pane.raw_output = b"alpha beta\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("copy-prompt-edit"), Size::new(40, 8))
@@ -18254,7 +17947,7 @@ bind -T copy-mode C-a send -X end-of-line
         let pane = state
             .find_pane_mut(pane_id)
             .expect("copy search prefill pane");
-        pane.parser.process(output);
+        pane.terminal.parser.process(output);
         pane.raw_output = output.to_vec();
         let (_, client_id) = state
             .register_client(Some("copy-search-prefill"), Size::new(40, 8))
@@ -18306,7 +17999,7 @@ bind -T copy-mode C-a send -X end-of-line
         let pane = state
             .find_pane_mut(pane_id)
             .expect("copy prompt behavior pane");
-        pane.parser.process(b"alpha beta\n");
+        pane.terminal.parser.process(b"alpha beta\n");
         pane.raw_output = b"alpha beta\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("copy-prompt-behavior"), Size::new(40, 8))
@@ -18456,7 +18149,7 @@ bind -T copy-mode C-a send -X end-of-line
         let pane = state
             .find_pane_mut(pane_id)
             .expect("attached copy key pane");
-        pane.parser.process(b"abcdef\n");
+        pane.terminal.parser.process(b"abcdef\n");
         pane.raw_output = b"abcdef\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("attached-copy-keys"), Size::new(30, 6))
@@ -18539,7 +18232,7 @@ bind -T copy-mode C-a send -X end-of-line
         let pane = state
             .find_pane_mut(pane_id)
             .expect("modified copy key pane");
-        pane.parser.process(b"one\ntwo\nthree\nfour\n");
+        pane.terminal.parser.process(b"one\ntwo\nthree\nfour\n");
         pane.raw_output = b"one\ntwo\nthree\nfour\n".to_vec();
         state
             .enter_copy_mode(
@@ -18591,7 +18284,7 @@ bind -T copy-mode C-a send -X end-of-line
         let pane = state
             .find_pane_mut(pane_id)
             .expect("attached vi selection pane");
-        pane.parser.process(b"abcdef\n");
+        pane.terminal.parser.process(b"abcdef\n");
         pane.raw_output = b"abcdef\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("attached-vi-selection"), Size::new(30, 6))
@@ -18648,7 +18341,7 @@ bind -T copy-mode C-a send -X end-of-line
             .expect("create attached vi r session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("attached vi r pane");
-        pane.parser.process(b"abcdef\n");
+        pane.terminal.parser.process(b"abcdef\n");
         pane.raw_output = b"abcdef\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("attached-vi-r"), Size::new(30, 6))
@@ -18693,7 +18386,7 @@ bind -T copy-mode C-a send -X end-of-line
             .expect("create copy-line state session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("copy-line state pane");
-        pane.parser.process(b"alpha beta\n");
+        pane.terminal.parser.process(b"alpha beta\n");
         pane.raw_output = b"alpha beta\n".to_vec();
         state
             .enter_copy_mode(Some("copy-line-state"), None, false, false,  false)
@@ -18807,7 +18500,7 @@ bind -r Right next-window
             .expect("create mouse session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("mouse pane");
-        pane.parser.process(b"zero\none\ntwo\nthree\nfour\nfive\n");
+        pane.terminal.parser.process(b"zero\none\ntwo\nthree\nfour\nfive\n");
         pane.raw_output = b"zero\none\ntwo\nthree\nfour\nfive\n".to_vec();
         state
             .enter_copy_mode(Some("mouse"), None, false, false,  false)
@@ -18933,7 +18626,7 @@ bind -r Right next-window
             .map(|row| format!("line {row:02} xxxxxxxxxx\n"))
             .collect::<String>();
         let pane = state.find_pane_mut(pane_id).expect("wheel selection pane");
-        pane.parser.process(output.as_bytes());
+        pane.terminal.parser.process(output.as_bytes());
         pane.raw_output = output.into_bytes();
         state
             .enter_copy_mode(Some("wheel-selection"), None, false, false,  false)
@@ -19006,7 +18699,7 @@ bind -r Right next-window
             .map(|row| format!("line {row:02}\n"))
             .collect::<String>();
         let pane = state.find_pane_mut(pane_id).expect("scrollbar mouse pane");
-        pane.parser.process(output.as_bytes());
+        pane.terminal.parser.process(output.as_bytes());
         pane.raw_output = output.into_bytes();
         state
             .enter_copy_mode(Some("scrollbar-mouse"), None, false, true,  false)
@@ -19098,7 +18791,7 @@ bind -r Right next-window
             .map(|row| format!("line {row:02}\n"))
             .collect::<String>();
         let pane = state.find_pane_mut(pane_id).expect("scrollbar grab pane");
-        pane.parser.process(output.as_bytes());
+        pane.terminal.parser.process(output.as_bytes());
         pane.raw_output = output.into_bytes();
         state
             .enter_copy_mode(Some("scrollbar-grab"), None, false, true,  false)
@@ -19175,7 +18868,7 @@ bind -r Right next-window
             .map(|row| format!("line {row:02}\n"))
             .collect::<String>();
         let pane = state.find_pane_mut(pane_id).expect("scrollbar render pane");
-        pane.parser.process(output.as_bytes());
+        pane.terminal.parser.process(output.as_bytes());
         pane.raw_output = output.into_bytes();
         let session_id = state.sessions[0].id;
         let rendered = state
@@ -19227,7 +18920,7 @@ bind -r Right next-window
             .map(|row| format!("line {row:02}\n"))
             .collect::<String>();
         let pane = state.find_pane_mut(pane_id).expect("copy scrollbar pane");
-        pane.parser.process(output.as_bytes());
+        pane.terminal.parser.process(output.as_bytes());
         pane.raw_output = output.into_bytes();
         state
             .enter_copy_mode(
@@ -19323,7 +19016,7 @@ bind -r Right next-window
             .map(|row| format!("SB{row:02} abcdefghij\r\n"))
             .collect::<String>();
         let pane = state.find_pane_mut(pane_id).expect("left scrollbar pane");
-        pane.parser.process(output.as_bytes());
+        pane.terminal.parser.process(output.as_bytes());
         pane.raw_output = output.into_bytes();
         let session_id = state.sessions[0].id;
         let rendered = state
@@ -19438,7 +19131,7 @@ bind -r Right next-window
             .expect("create copy command session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("copy command pane");
-        pane.parser.process(b"alpha beta\n");
+        pane.terminal.parser.process(b"alpha beta\n");
         pane.raw_output = b"alpha beta\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("copy-command"), Size::new(30, 6))
@@ -19509,7 +19202,7 @@ bind -r Right next-window
         let pane = state
             .find_pane_mut(pane_id)
             .expect("incremental search pane");
-        pane.parser.process(output);
+        pane.terminal.parser.process(output);
         pane.raw_output = output.to_vec();
         state
             .enter_copy_mode(Some("incremental-origin"), None, false, true,  false)
@@ -19575,7 +19268,7 @@ bind -r Right next-window
             .expect("create mouse click session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("mouse click pane");
-        pane.parser.process(b"alpha beta\n");
+        pane.terminal.parser.process(b"alpha beta\n");
         pane.raw_output = b"alpha beta\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("mouse-clicks"), Size::new(30, 6))
@@ -19620,7 +19313,7 @@ bind -r Right next-window
             .expect("create mouse drag session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("mouse drag pane");
-        pane.parser.process(b"alpha beta\n");
+        pane.terminal.parser.process(b"alpha beta\n");
         pane.raw_output = b"alpha beta\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("mouse-drag"), Size::new(30, 6))
@@ -19722,7 +19415,7 @@ bind -r Right next-window
             .expect("create wide mouse session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("wide mouse pane");
-        pane.parser.process("abc中\n".as_bytes());
+        pane.terminal.parser.process("abc中\n".as_bytes());
         pane.raw_output = "abc中\n".as_bytes().to_vec();
         state
             .enter_copy_mode(Some("mouse-wide"), None, false, false,  false)
@@ -19845,7 +19538,7 @@ bind -r Right next-window
             .expect("create mouse format session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("mouse format pane");
-        pane.parser.process(b"alpha beta gamma\n");
+        pane.terminal.parser.process(b"alpha beta gamma\n");
         pane.raw_output = b"alpha beta gamma\n".to_vec();
         let (_, client_id) = state
             .register_client(Some("mouse-format"), Size::new(30, 6))
@@ -19936,7 +19629,7 @@ bind -r Right next-window
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("mouse hyperlink pane");
         pane.raw_output = b"\x1b]8;;https://example.com\x1b\\LINKED\x1b]8;;\x1b\\\n".to_vec();
-        pane.parser.process(&pane.raw_output);
+        pane.terminal.parser.process(&pane.raw_output);
         let (_, client_id) = state
             .register_client(Some("mouse-hyperlink"), Size::new(30, 6))
             .expect("register mouse hyperlink client");
@@ -20030,7 +19723,7 @@ bind -r Right next-window
         state
             .find_pane_mut(pane_id)
             .expect("restore mode pane")
-            .parser
+            .terminal.parser
             .process(b"\x1b[?1h\x1b=");
         let (session_id, client_id) = state
             .register_client(Some("restore-modes"), Size::new(20, 5))
@@ -20068,12 +19761,12 @@ bind -r Right next-window
         let pane = state.find_pane_mut(pane_id).expect("history checkpoint pane");
         for line in 0..80 {
             let output = format!("LINE_{line:03}\r\n");
-            pane.output_state
-                .process(&mut pane.parser, output.as_bytes());
+            pane.terminal.output_state
+                .process(&mut pane.terminal.parser, output.as_bytes());
             pane.raw_output.extend_from_slice(output.as_bytes());
         }
-        let (expected_history, expected_live) = history_rows(&mut pane.parser);
-        let expected_contents = pane.parser.screen().contents_formatted();
+        let (expected_history, expected_live) = history_rows(&mut pane.terminal.parser);
+        let expected_contents = pane.terminal.parser.screen().contents_formatted();
         checkpoint_raw_output(pane);
 
         let mut replayed = Parser::new(NonZeroU16::new(5).unwrap(), NonZeroU16::new(20).unwrap(), 10_000);
@@ -20082,7 +19775,7 @@ bind -r Right next-window
         assert_eq!(history, expected_history);
         assert_eq!(live, expected_live);
         assert_eq!(replayed.screen().contents_formatted(), expected_contents);
-        assert_eq!(replayed.screen().cursor_position(), pane.parser.screen().cursor_position());
+        assert_eq!(replayed.screen().cursor_position(), pane.terminal.parser.screen().cursor_position());
     }
 
     #[test]
@@ -20113,12 +19806,12 @@ bind -r Right next-window
             b"\x81\x82\x1b]2;title".as_slice(),
             b"\x07wide\xe7\x95\x8c\r\n".as_slice(),
         ] {
-            pane.output_state.process(&mut pane.parser, chunk);
+            pane.terminal.output_state.process(&mut pane.terminal.parser, chunk);
             retain_raw_output(pane, chunk, 100);
         }
         checkpoint_raw_output(pane);
         for chunk in [b"\x1b[31mred\x1b[0m tail".as_slice(), b"\r\nnext".as_slice()] {
-            pane.output_state.process(&mut pane.parser, chunk);
+            pane.terminal.output_state.process(&mut pane.terminal.parser, chunk);
             retain_raw_output(pane, chunk, 100);
         }
 
@@ -20126,11 +19819,11 @@ bind -r Right next-window
         terminal::replay(&mut replayed, &pane.raw_output);
         assert_eq!(
             replayed.screen().contents_formatted(),
-            pane.parser.screen().contents_formatted()
+            pane.terminal.parser.screen().contents_formatted()
         );
         assert_eq!(
             replayed.screen().cursor_position(),
-            pane.parser.screen().cursor_position()
+            pane.terminal.parser.screen().cursor_position()
         );
     }
 
@@ -20157,7 +19850,7 @@ bind -r Right next-window
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("alternate checkpoint pane");
         let output = b"normal\x1b[?1049hALT\x1b[2;3Hview";
-        pane.output_state.process(&mut pane.parser, output);
+        pane.terminal.output_state.process(&mut pane.terminal.parser, output);
         retain_raw_output(pane, output, 100);
         checkpoint_raw_output(pane);
 
@@ -20166,11 +19859,11 @@ bind -r Right next-window
         assert!(replayed.screen().alternate_screen());
         assert_eq!(
             replayed.screen().contents_formatted(),
-            pane.parser.screen().contents_formatted()
+            pane.terminal.parser.screen().contents_formatted()
         );
         assert_eq!(
             replayed.screen().cursor_position(),
-            pane.parser.screen().cursor_position()
+            pane.terminal.parser.screen().cursor_position()
         );
     }
 
@@ -20196,10 +19889,10 @@ bind -r Right next-window
             .expect("create checkpoint session");
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("checkpoint pane");
-        pane.parser
+        pane.terminal.parser
             .process(b"\x1b[31mred\x1b[0m\r\nsecond\x1b[2;4Htail");
-        let expected_contents = pane.parser.screen().contents();
-        let expected_cursor = pane.parser.screen().cursor_position();
+        let expected_contents = pane.terminal.parser.screen().contents();
+        let expected_cursor = pane.terminal.parser.screen().cursor_position();
         checkpoint_raw_output(pane);
 
         assert!(!pane.raw_output.is_empty());
@@ -20208,17 +19901,17 @@ bind -r Right next-window
         assert_eq!(replayed.screen().contents(), expected_contents);
         assert_eq!(replayed.screen().cursor_position(), expected_cursor);
 
-        pane.history_floor = 7;
-        pane.parser.process(b"\x1b[2J\x1b[Hcheckpoint");
-        let budget = raw_output_budget(pane.parser.screen().size().1.get(), 10_000);
+        pane.terminal.history_floor = 7;
+        pane.terminal.parser.process(b"\x1b[2J\x1b[Hcheckpoint");
+        let budget = raw_output_budget(pane.terminal.parser.screen().size().1.get(), 10_000);
         retain_raw_output(pane, &vec![b'x'; budget + 1], 10_000);
         assert!(pane.raw_output.len() < budget);
-        assert_eq!(pane.history_floor, 0);
+        assert_eq!(pane.terminal.history_floor, 0);
         let mut replayed = Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(20).unwrap(), 100);
         terminal::replay(&mut replayed, &pane.raw_output);
         assert_eq!(
             replayed.screen().contents(),
-            pane.parser.screen().contents()
+            pane.terminal.parser.screen().contents()
         );
     }
 
@@ -20245,7 +19938,7 @@ bind -r Right next-window
         let pane_id = state.sessions[0].windows[0].panes[0].id;
         let pane = state.find_pane_mut(pane_id).expect("clear-history pane");
         let output = b"old-0\r\nold-1\r\nold-2\r\nold-3\r\nvisible\x1b[2;4Htail";
-        pane.parser.process(output);
+        pane.terminal.parser.process(output);
         pane.raw_output = output.to_vec();
 
         execute_request(
@@ -20263,12 +19956,40 @@ bind -r Right next-window
         terminal::replay(&mut replayed, &pane.raw_output);
         assert_eq!(
             replayed.screen().contents(),
-            pane.parser.screen().contents()
+            pane.terminal.parser.screen().contents()
         );
         assert_eq!(
             replayed.screen().cursor_position(),
-            pane.parser.screen().cursor_position()
+            pane.terminal.parser.screen().cursor_position()
         );
+    }
+
+    #[test]
+    fn capture_retains_styled_wrapped_links_after_legacy_checkpoint_and_resize() {
+        let size = Size::new(12, 3);
+        let mut pane = Pane::empty(0, 0, size).expect("create checkpoint fixture pane");
+        let line = b"\x1b[31m\x1b]8;id=history;https://example.test\x07A\tBCDEZ\x1b]8;;\x07\x1b[0m\r\n";
+        pane.terminal.feed(line);
+        pane.terminal.feed(b"next\r\nafter\r\nlast\r\n");
+        pane.raw_output.resize(raw_output_budget(size.cols(), 10_000), b'x');
+        retain_raw_output(&mut pane, b"!", 10_000);
+        assert!(pane.raw_output.len() < raw_output_budget(size.cols(), 10_000));
+        pane.terminal.apply_control(terminal::TerminalControl::Resize(Size::new(12, 2)));
+
+        let screen = pane.terminal.parser.screen();
+        assert_eq!(screen.retained_row_copy_text(0).as_deref(), Some("A\tBCDE"));
+        assert_eq!(retained_hyperlink_at(screen, 0, 8), "https://example.test");
+        let row = capture_row(
+            screen,
+            0,
+            CaptureFormat { escape: true, join: true, preserve_trailing: false },
+            &mut CaptureStyle::default(),
+        );
+        assert!(row.wrapped);
+        let capture = String::from_utf8(row.text).expect("capture contains UTF-8");
+        assert!(capture.contains("\x1b[31m"), "{capture:?}");
+        assert!(capture.contains("\x1b]8;id=history;https://example.test"), "{capture:?}");
+        assert_eq!(screen.retained_row_text(1).as_deref(), Some("Z"));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use std::io;
+use std::num::NonZeroU16;
 use std::os::fd::AsFd;
 
-use crate::model::Size;
+use crate::model::{Size, resize_parser_to_rect};
 use rustix::termios::{
     OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcgetwinsize, tcsetattr,
 };
@@ -9,6 +10,55 @@ use vt100::Parser;
 
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
 const MAX_CONTROL_SEQUENCE_BYTES: usize = 4096;
+
+pub(crate) struct PaneTerminal {
+    pub(crate) parser: Parser,
+    pub(crate) output_state: OutputState,
+    pub(crate) history_floor: usize,
+}
+
+pub(crate) enum TerminalControl {
+    Resize(Size),
+    Reset,
+    ClearHistory,
+}
+
+impl PaneTerminal {
+    pub(crate) fn new(size: Size, history_limit: usize) -> Self {
+        Self {
+            parser: Parser::new(
+                NonZeroU16::new(size.rows().max(1)).unwrap(),
+                NonZeroU16::new(size.cols().max(1)).unwrap(),
+                history_limit,
+            ),
+            output_state: OutputState::default(),
+            history_floor: 0,
+        }
+    }
+
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        self.output_state.process(&mut self.parser, bytes);
+    }
+
+    pub(crate) fn apply_control(&mut self, control: TerminalControl) {
+        match control {
+            TerminalControl::Resize(size) => {
+                if resize_parser_to_rect(&mut self.parser, size.rows(), size.cols()) {
+                    self.output_state.reset_transient();
+                }
+            }
+            TerminalControl::Reset => {
+                self.output_state = OutputState::default();
+                self.parser.process(b"\x1bc");
+                self.history_floor = 0;
+            }
+            TerminalControl::ClearHistory => {
+                self.parser.screen_mut().clear_scrollback();
+                self.history_floor = 0;
+            }
+        }
+    }
+}
 
 /// State needed to replay PTY output while preserving terminal sequences that
 /// may be split across read boundaries. `vt100` handles the terminal state;
@@ -23,6 +73,58 @@ pub(crate) struct OutputState {
     focus_events: bool,
     extended_keys: bool,
     query_replies: Vec<u8>,
+    metadata: TerminalMetadata,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TerminalMetadata {
+    pub(crate) title: Option<String>,
+    pub(crate) path: Option<String>,
+}
+
+impl TerminalMetadata {
+    fn observe(&mut self, sequence: &[u8]) {
+        let Some(osc) = sequence.strip_prefix(b"\x1b]") else {
+            return;
+        };
+        let Some(body) = osc.strip_suffix(b"\x07").or_else(|| osc.strip_suffix(b"\x1b\\")) else {
+            return;
+        };
+        if let Some(title) = body.strip_prefix(b"2;") {
+            if let Ok(title) = std::str::from_utf8(title) {
+                self.title = Some(title.to_owned());
+            }
+        } else if let Some(path) = body.strip_prefix(b"7;")
+            && let Some(path) = decode_osc7_path(path)
+        {
+            self.path = Some(path);
+        }
+    }
+}
+
+fn decode_osc7_path(value: &[u8]) -> Option<String> {
+    let value = std::str::from_utf8(value).ok()?;
+    let path = if let Some(rest) = value.strip_prefix("file://") {
+        if rest.starts_with('/') {
+            rest
+        } else {
+            rest.find('/').map_or(rest, |start| &rest[start..])
+        }
+    } else {
+        value
+    };
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut characters = path.bytes();
+    while let Some(byte) = characters.next() {
+        if byte == b'%' {
+            let high = char::from(characters.next()?).to_digit(16)? as u8;
+            let low = char::from(characters.next()?).to_digit(16)? as u8;
+            bytes.push(high * 16 + low);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8(bytes).ok()
 }
 
 impl Default for OutputState {
@@ -35,6 +137,7 @@ impl Default for OutputState {
             focus_events: false,
             extended_keys: false,
             query_replies: Vec::new(),
+            metadata: TerminalMetadata::default(),
         }
     }
 }
@@ -66,6 +169,7 @@ impl OutputState {
             focus_events: &mut self.focus_events,
             extended_keys: &mut self.extended_keys,
             query_replies: &mut self.query_replies,
+            metadata: &mut self.metadata,
         };
         replay_terminal_bytes(parser, &ready, &mut replay);
     }
@@ -94,6 +198,10 @@ impl OutputState {
 
     pub(crate) fn take_query_replies(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.query_replies)
+    }
+
+    pub(crate) fn take_metadata(&mut self) -> TerminalMetadata {
+        std::mem::take(&mut self.metadata)
     }
 
     pub(crate) fn reset_transient(&mut self) {
@@ -135,6 +243,13 @@ fn control_string_end(bytes: &[u8]) -> Option<usize> {
 
 fn incomplete_escape_start(bytes: &[u8]) -> Option<usize> {
     let start = bytes.iter().rposition(|byte| *byte == 0x1b)?;
+    if start + 1 == bytes.len()
+        && let Some(previous) = bytes[..start].iter().rposition(|byte| *byte == 0x1b)
+        && matches!(bytes.get(previous + 1), Some(b']' | b'P' | b'^' | b'_'))
+        && escape_end(bytes, previous).is_none()
+    {
+        return Some(previous);
+    }
     escape_end(bytes, start).is_none().then_some(start)
 }
 
@@ -202,6 +317,7 @@ struct ReplayState<'a> {
     focus_events: &'a mut bool,
     extended_keys: &'a mut bool,
     query_replies: &'a mut Vec<u8>,
+    metadata: &'a mut TerminalMetadata,
 }
 
 fn replay_terminal_bytes(parser: &mut Parser, bytes: &[u8], state: &mut ReplayState<'_>) {
@@ -211,6 +327,7 @@ fn replay_terminal_bytes(parser: &mut Parser, bytes: &[u8], state: &mut ReplaySt
             && let Some(end) = escape_end(bytes, index)
         {
             let sequence = &bytes[index..end];
+            state.metadata.observe(sequence);
             if sequence == b"\x1b[s" {
                 parser.process(b"\x1b7");
             } else if sequence == b"\x1b[u" {

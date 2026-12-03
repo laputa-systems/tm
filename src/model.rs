@@ -5,7 +5,7 @@ use vt100::Parser;
 
 use crate::copy_mode::{CopyModeKeys, CopyModeOptions, CopyModeState};
 use crate::pty::Pty;
-use crate::terminal::{self, OutputState};
+use crate::terminal::{self, PaneTerminal, TerminalControl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Size {
@@ -585,7 +585,7 @@ pub(crate) struct Pane {
     pub id: u64,
     pub index: u32,
     pub rect: Rect,
-    pub parser: Parser,
+    pub terminal: PaneTerminal,
     pub pty: Pty,
     pub command: String,
     pub command_args: Vec<String>,
@@ -601,8 +601,6 @@ pub(crate) struct Pane {
     pub panes_mode: bool,
     pub copy_prompt_history: Vec<Vec<u8>>,
     pub raw_output: Vec<u8>,
-    pub output_state: OutputState,
-    pub history_floor: usize,
     pub focused: bool,
     pub active_point: u64,
     pub options: HashMap<String, String>,
@@ -642,7 +640,7 @@ impl Pane {
                 cols: size.cols,
                 rows: size.rows,
             },
-            parser: Parser::new(NonZeroU16::new(size.rows).unwrap(), NonZeroU16::new(size.cols).unwrap(), 10_000),
+            terminal: PaneTerminal::new(size, 10_000),
             pty,
             command,
             command_args,
@@ -656,8 +654,6 @@ impl Pane {
             panes_mode: false,
             copy_prompt_history: Vec::new(),
             raw_output: Vec::new(),
-            output_state: OutputState::default(),
-            history_floor: 0,
             focused: false,
             active_point: 0,
             options: HashMap::new(),
@@ -682,28 +678,23 @@ impl Pane {
         mut source: Option<CopySource>,
         history_limit: usize,
     ) {
-        let raw_output = source.as_ref().map_or_else(
-            || self.raw_output.clone(),
-            |source| source.raw_output.clone(),
-        );
         let source_history_floor = source
             .as_ref()
             .map_or(options.history_floor, |source| source.history_floor);
         let mut source_parser = source
             .as_ref()
             .map(|_| Parser::new(NonZeroU16::new(self.rect.rows.max(1)).unwrap(), NonZeroU16::new(self.rect.cols.max(1)).unwrap(), history_limit));
-        if let Some(parser) = source_parser.as_mut() {
-            terminal::replay(parser, &raw_output);
+        if let (Some(parser), Some(source)) = (source_parser.as_mut(), &source) {
+            terminal::replay(parser, &source.raw_output);
         }
         let parser = source_parser
             .as_mut()
-            .map_or(&mut self.parser, |parser| parser);
+            .map_or(&mut self.terminal.parser, |parser| parser);
         let mut options = options;
         options.history_floor = source_history_floor;
         self.copy_mode = Some(CopyModeState::new(
             parser,
             options,
-            &raw_output,
         ));
         if let (Some(source), Some(mut parser)) = (&mut source, source_parser) {
             parser.screen_mut().set_scrollback(0);
@@ -721,13 +712,14 @@ impl Pane {
     }
 
     pub(crate) fn linked_clone(&self) -> Self {
-        let mut parser = Parser::new(NonZeroU16::new(self.rect.rows.max(1)).unwrap(), NonZeroU16::new(self.rect.cols.max(1)).unwrap(), 10_000);
-        terminal::replay(&mut parser, &self.raw_output);
+        let mut terminal = PaneTerminal::new(Size::new(self.rect.cols, self.rect.rows), 10_000);
+        terminal::replay(&mut terminal.parser, &self.raw_output);
+        terminal.history_floor = self.terminal.history_floor;
         Self {
             id: self.id,
             index: self.index,
             rect: self.rect,
-            parser,
+            terminal,
             pty: self.pty.clone(),
             command: self.command.clone(),
             command_args: self.command_args.clone(),
@@ -741,8 +733,6 @@ impl Pane {
             panes_mode: false,
             copy_prompt_history: self.copy_prompt_history.clone(),
             raw_output: self.raw_output.clone(),
-            output_state: OutputState::default(),
-            history_floor: self.history_floor,
             focused: self.focused,
             active_point: self.active_point,
             options: self.options.clone(),
@@ -837,16 +827,10 @@ impl Window {
                         rows: self.size.rows,
                     };
                 }
-                if resize_parser_to_rect(
-                    &mut pane.parser,
-                    pane.rect.rows.max(1),
+                pane.terminal.apply_control(TerminalControl::Resize(Size::new(
                     pane.rect.cols.max(1),
-                ) {
-                    // The re-anchor is synthetic terminal output. Reset the
-                    // PTY stream normalizer so its wrap/REP state cannot refer
-                    // to bytes that were only used to restore the screen.
-                    pane.output_state.reset_transient();
-                }
+                    pane.rect.rows.max(1),
+                )));
             }
         }
     }
@@ -975,7 +959,7 @@ impl Window {
 /// the top, which drops a shell prompt at the bottom of the pane until the
 /// child redraws after SIGWINCH. Re-anchor the visible rows first so a frame
 /// rendered between the resize and that redraw still represents the pane.
-fn resize_parser_to_rect(parser: &mut Parser, rows: u16, cols: u16) -> bool {
+pub(crate) fn resize_parser_to_rect(parser: &mut Parser, rows: u16, cols: u16) -> bool {
     let screen = parser.screen();
     let (old_rows, old_cols) = screen.size();
     if old_rows.get() <= rows {
@@ -1197,7 +1181,7 @@ mod tests {
     #[test]
     fn shrinking_a_pane_keeps_its_newest_visible_rows() {
         let mut pane = Pane::empty(1, 0, Size::new(20, 6)).expect("empty resize pane");
-        pane.parser
+        pane.terminal.parser
             .process(b"line-0\r\nline-1\r\nline-2\r\nline-3\r\nline-4\r\nline-5");
         let mut window = Window::new(1, 0, "resize".to_owned(), Size::new(20, 6), pane);
         window.layout = Layout::Split {
@@ -1210,6 +1194,6 @@ mod tests {
             .panes
             .push(Pane::empty(2, 1, Size::new(20, 6)).expect("second resize pane"));
         window.reflow();
-        assert_eq!(window.panes[0].parser.screen().contents(), "line-3\nline-4\nline-5");
+        assert_eq!(window.panes[0].terminal.parser.screen().contents(), "line-3\nline-4\nline-5");
     }
 }

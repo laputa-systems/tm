@@ -1,4 +1,4 @@
-use vt100::{Cell, Color, Parser};
+use vt100::{Cell, Color, Screen};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct CaptureStyle {
@@ -57,44 +57,44 @@ pub(crate) struct CapturedRow {
 }
 
 pub(crate) fn capture_row(
-    parser: &mut Parser,
-    history_rows: usize,
+    screen: &Screen,
     row: usize,
     format: CaptureFormat,
     previous: &mut CaptureStyle,
 ) -> CapturedRow {
-    let saved = parser.screen().scrollback();
-    let (rows, cols) = parser.screen().size();
-    let (offset, visible_row) = if row < history_rows {
-        (history_rows - row, 0)
-    } else {
-        (0, (row - history_rows).min(usize::from(rows.get()).saturating_sub(1)))
+    let Some(row) = screen.retained_row(row) else {
+        return CapturedRow { text: Vec::new(), wrapped: false };
     };
-    parser.screen_mut().set_scrollback(offset);
-    let visible_row = u16::try_from(visible_row).unwrap_or(u16::MAX);
-    let screen = parser.screen();
-    let cells = (0..cols.get())
-        .filter_map(|column| screen.cell(visible_row, column).cloned())
-        .collect::<Vec<_>>();
-    let wrapped = screen.row_wrapped(visible_row);
-    parser.screen_mut().set_scrollback(saved);
+    let width = usize::from(screen.size().1.get());
+    let cells = &row.cells[..row.cells.len().min(width)];
 
     let end = if format.join {
-        written_extent(&cells)
+        written_extent(cells)
     } else {
-        allocated_extent(&cells)
+        allocated_extent(cells, width)
     };
     let mut text = Vec::new();
-    for cell in cells.iter().take(end) {
-        if cell.is_wide_continuation() {
+    let mut links = row.hyperlinks.iter().peekable();
+    let mut active_link = None;
+    for column in 0..end {
+        let cell = cells.get(column);
+        if cell.is_some_and(Cell::is_wide_continuation) {
             continue;
         }
         if format.escape {
-            let style = CaptureStyle::of_cell(cell);
+            let style = cell.map_or_else(CaptureStyle::default, CaptureStyle::of_cell);
             write_style_transition(&mut text, *previous, style);
             *previous = style;
+            let link = links.next_if(|(col, _)| usize::from(*col) == column)
+                .map(|(_, payload)| payload.as_str());
+            if active_link != link {
+                text.extend_from_slice(b"\x1b]8;");
+                text.extend_from_slice(link.unwrap_or(";").as_bytes());
+                text.extend_from_slice(b"\x1b\\");
+                active_link = link;
+            }
         }
-        if cell.has_contents() {
+        if let Some(cell) = cell.filter(|cell| cell.has_contents()) {
             text.extend_from_slice(cell.contents().as_bytes());
         } else {
             text.push(b' ');
@@ -105,7 +105,10 @@ pub(crate) fn capture_row(
             text.pop();
         }
     }
-    CapturedRow { text, wrapped }
+    if active_link.is_some() {
+        text.extend_from_slice(b"\x1b]8;;\x1b\\");
+    }
+    CapturedRow { text, wrapped: row.wrapped && row.cells.len() >= width }
 }
 
 fn written_extent(cells: &[Cell]) -> usize {
@@ -119,8 +122,7 @@ fn written_extent(cells: &[Cell]) -> usize {
 /// line storage grew to, which depends on how each run of identically styled
 /// cells extended the line. vt100 keeps no such history, so the capacity is
 /// rebuilt from the cells that currently carry content or a background.
-fn allocated_extent(cells: &[Cell]) -> usize {
-    let width = cells.len();
+fn allocated_extent(cells: &[Cell], width: usize) -> usize {
     let mut capacity = 0;
     let mut run_style: Option<CaptureStyle> = None;
     for (index, cell) in cells.iter().enumerate() {
@@ -138,7 +140,7 @@ fn allocated_extent(cells: &[Cell]) -> usize {
         run_style = style;
     }
     if run_style.is_some() {
-        capacity = capacity.max(grown_capacity(width, capacity, width));
+        capacity = capacity.max(grown_capacity(cells.len(), capacity, width));
     }
     capacity
 }

@@ -61,7 +61,7 @@ impl DisplaySnapshot<'_> {
             let content_rect =
                 pane_content_rect(pane, &window.options, options, history_limit);
             if let Some(mode) = &pane.copy_mode {
-                let parser = pane.copy_source.as_ref().map_or(&pane.parser, |source| {
+                let parser = pane.copy_source.as_ref().map_or(&pane.terminal.parser, |source| {
                     &source.parser.as_ref().expect("prepared copy source").parser
                 });
                 let (cursor_row, cursor_col) = mode.cursor_viewport(parser);
@@ -190,7 +190,7 @@ impl DisplaySnapshot<'_> {
                     options,
                 );
             } else {
-                let screen = pane.parser.screen();
+                let screen = pane.terminal.parser.screen();
                 if pane.id == window.active_pane && !screen.hide_cursor() && !pane.dead {
                     let (row, col) = screen.cursor_position();
                     cursor = DisplayCursor::Visible {
