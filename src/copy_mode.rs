@@ -405,7 +405,6 @@ pub(crate) struct CopyModeState {
     pub keys: CopyModeKeys,
     wrap_search: bool,
     word_separators: String,
-    tab_lines: Vec<(usize, String)>,
     history_floor: usize,
     last_search: Option<(String, bool, bool)>,
     search_origin: Option<CopyPosition>,
@@ -441,16 +440,17 @@ pub(crate) struct CopyModeOptions<'a> {
 }
 
 impl CopyModeState {
-    pub(crate) fn new(parser: &mut Parser, options: CopyModeOptions<'_>, raw_output: &[u8]) -> Self {
-        let (history, live) = history_rows(parser);
+    pub(crate) fn new(parser: &mut Parser, options: CopyModeOptions<'_>) -> Self {
+        let screen = parser.screen();
+        let history = screen.scrollback_len().saturating_sub(options.history_floor);
+        let live = usize::from(screen.size().0.get());
         let live_row = usize::from(parser.screen().cursor_position().0);
         let live_col = usize::from(parser.screen().cursor_position().1);
         let scroll_offset = 0;
         let cursor = CopyPosition {
             row: history
-                .len()
                 .saturating_add(live_row)
-                .min(history.len().saturating_add(live.len()).saturating_sub(1)),
+                .min(history.saturating_add(live).saturating_sub(1)),
             col: live_col,
         };
         let mut state = Self {
@@ -470,7 +470,6 @@ impl CopyModeState {
             keys: options.keys,
             wrap_search: options.wrap_search,
             word_separators: options.word_separators.to_owned(),
-            tab_lines: tab_lines(raw_output),
             history_floor: options.history_floor,
             last_search: None,
             search_origin: None,
@@ -571,16 +570,14 @@ impl CopyModeState {
                 };
             }
             CopyAction::StartOfLine => {
-                let wrapped = self.wrapped_rows(parser);
-                while self.cursor.row > 0 && wrapped.get(self.cursor.row - 1) == Some(&true) {
+                while self.cursor.row > 0 && self.row_wrapped(parser, self.cursor.row - 1) {
                     self.cursor.row -= 1;
                 }
                 self.cursor.col = 0;
             }
             CopyAction::EndOfLine => {
-                let wrapped = self.wrapped_rows(parser);
-                while wrapped.get(self.cursor.row) == Some(&true)
-                    && self.cursor.row + 1 < wrapped.len()
+                while self.row_wrapped(parser, self.cursor.row)
+                    && self.cursor.row < self.bottom_row(parser)
                 {
                     self.cursor.row += 1;
                 }
@@ -606,19 +603,16 @@ impl CopyModeState {
             }
             CopyAction::SelectWord => {
                 self.selection_mode = SelectionMode::Word;
-                let (history, live) = self.history_rows(parser);
-                let lines = history.into_iter().chain(live).collect::<Vec<_>>();
-                let wrapped = self.wrapped_rows(parser);
+                let mut lines = CopyLines::new(parser, self.history_floor);
                 let start = previous_word(
-                    &lines,
-                    &wrapped,
+                    &mut lines,
                     self.cursor,
                     &self.word_separators,
                     false,
                     false,
                     self.keys,
                 );
-                let end = next_word(&lines, start, &self.word_separators, false, true, self.keys);
+                let end = next_word(&mut lines, start, &self.word_separators, false, true, self.keys);
                 self.anchor = Some(start);
                 self.cursor = end;
                 self.selection_active = true;
@@ -1118,7 +1112,7 @@ impl CopyModeState {
     /// Classify a row on the visible scrollbar track. The track is derived
     /// from retained history and viewport state rather than rendered styling,
     /// so mouse interaction remains testable without a terminal.
-    pub(crate) fn scrollbar_hit(&self, parser: &mut Parser, row: usize) -> CopyScrollbarHit {
+    pub(crate) fn scrollbar_hit(&self, parser: &Parser, row: usize) -> CopyScrollbarHit {
         let viewport_rows = usize::from(parser.screen().size().0.get()).max(1);
         let total_rows = self.total_rows(parser);
         let max_scroll = self.max_scroll(parser);
@@ -1131,7 +1125,7 @@ impl CopyModeState {
         )
     }
 
-    pub(crate) fn scrollbar_slider_offset(&self, parser: &mut Parser, row: usize) -> Option<usize> {
+    pub(crate) fn scrollbar_slider_offset(&self, parser: &Parser, row: usize) -> Option<usize> {
         let viewport_rows = usize::from(parser.screen().size().0.get()).max(1);
         let total_rows = self.total_rows(parser);
         let max_scroll = self.max_scroll(parser);
@@ -1163,10 +1157,8 @@ impl CopyModeState {
 
     /// Reconcile copy mode with the pane's current terminal snapshot after a
     /// `refresh-from-pane` action. The parser already contains the latest PTY
-    /// output; this updates the raw stream used for tab-cell reconstruction
-    /// and keeps the logical cursor inside the new history bounds.
-    pub(crate) fn refresh_now(&mut self, parser: &mut Parser, raw_output: &[u8]) {
-        self.tab_lines = tab_lines(raw_output);
+    /// output; keep the logical cursor inside the new history bounds.
+    pub(crate) fn refresh_now(&mut self, parser: &mut Parser) {
         if self.scroll_offset == 0 && !self.selection_present() {
             self.cursor.row = self.bottom_row(parser);
             self.cursor.col = self.line_width(parser, self.cursor.row);
@@ -1179,11 +1171,10 @@ impl CopyModeState {
     /// Apply an output-driven refresh while automatic refresh is enabled.
     /// Selections remain stable, while a view at the live edge follows new
     /// output in the same way tmux's refresh timer does.
-    pub(crate) fn refresh_live(&mut self, parser: &mut Parser, raw_output: &[u8]) {
+    pub(crate) fn refresh_live(&mut self, parser: &mut Parser) {
         if !self.refresh_active || self.selection_present() {
             return;
         }
-        self.tab_lines = tab_lines(raw_output);
         if self.scroll_offset == 0 {
             self.cursor.row = self.bottom_row(parser);
             self.cursor.col = self.line_width(parser, self.cursor.row);
@@ -1553,7 +1544,7 @@ impl CopyModeState {
     /// Return the word under the copy cursor using the same separator class
     /// that drives word motion. This is exposed by tmux as
     /// `copy_cursor_word` and consumed by the Vi `#` and `*` bindings.
-    pub(crate) fn cursor_word(&self, parser: &mut Parser) -> String {
+    pub(crate) fn cursor_word(&self, parser: &Parser) -> String {
         let Some(line) = self.row_text(parser, self.cursor.row) else {
             return String::new();
         };
@@ -1589,7 +1580,7 @@ impl CopyModeState {
     /// Return the logical line containing the copy cursor. tmux exposes this
     /// as `copy_cursor_line` so bindings and position formats can inspect the
     /// current mode context without scraping the rendered terminal.
-    pub(crate) fn cursor_line(&self, parser: &mut Parser) -> String {
+    pub(crate) fn cursor_line(&self, parser: &Parser) -> String {
         self.row_text(parser, self.cursor.row).unwrap_or_default()
     }
 
@@ -1603,7 +1594,7 @@ impl CopyModeState {
         self.total_rows(parser).saturating_sub(1)
     }
 
-    fn max_scroll(&self, parser: &mut Parser) -> usize {
+    fn max_scroll(&self, parser: &Parser) -> usize {
         self.history_len(parser)
     }
 
@@ -1707,8 +1698,7 @@ impl CopyModeState {
         let Some(character) = needle.chars().next() else {
             return;
         };
-        let (history, live) = self.history_rows(parser);
-        let lines = history.into_iter().chain(live).collect::<Vec<_>>();
+        let mut lines = CopyLines::new(parser, self.history_floor);
         let forward = matches!(
             action,
             CopyAction::JumpForward(_) | CopyAction::JumpToForward(_)
@@ -1718,13 +1708,13 @@ impl CopyModeState {
             CopyAction::JumpToForward(_) | CopyAction::JumpToBackward(_)
         );
         let found = if forward {
-            (self.cursor.row..lines.len()).find_map(|row| {
+            (self.cursor.row..lines.len).find_map(|row| {
                 let start = if row == self.cursor.row {
                     self.cursor.col.saturating_add(1)
                 } else {
                     0
                 };
-                lines[row]
+                lines.line(row)
                     .chars()
                     .enumerate()
                     .skip(start)
@@ -1736,9 +1726,9 @@ impl CopyModeState {
                 let end = if row == self.cursor.row {
                     self.cursor.col
                 } else {
-                    lines[row].chars().count()
+                    lines.line(row).chars().count()
                 };
-                lines[row]
+                lines.line(row)
                     .chars()
                     .enumerate()
                     .take(end)
@@ -1765,25 +1755,24 @@ impl CopyModeState {
     }
 
     fn move_paragraph(&mut self, parser: &mut Parser, next: bool) {
-        let (history, live) = self.history_rows(parser);
-        let lines = history.into_iter().chain(live).collect::<Vec<_>>();
+        let mut lines = CopyLines::new(parser, self.history_floor);
         let is_blank = |line: &str| line.trim().is_empty();
         if next {
             let mut row = self.cursor.row;
-            while row + 1 < lines.len() && is_blank(&lines[row]) {
+            while row + 1 < lines.len && is_blank(lines.line(row)) {
                 row += 1;
             }
-            while row + 1 < lines.len() && !is_blank(&lines[row]) {
+            while row + 1 < lines.len && !is_blank(lines.line(row)) {
                 row += 1;
             }
             self.cursor.row = row;
             self.cursor.col = self.line_width(parser, row);
         } else {
             let mut row = self.cursor.row;
-            while row > 0 && is_blank(&lines[row]) {
+            while row > 0 && is_blank(lines.line(row)) {
                 row -= 1;
             }
-            while row > 0 && !is_blank(&lines[row]) {
+            while row > 0 && !is_blank(lines.line(row)) {
                 row -= 1;
             }
             self.cursor.row = row;
@@ -1793,49 +1782,44 @@ impl CopyModeState {
     }
 
     fn match_bracket(&mut self, parser: &mut Parser, next: bool) {
-        let (history, live) = self.history_rows(parser);
-        let lines = history.into_iter().chain(live).collect::<Vec<_>>();
+        let mut lines = CopyLines::new(parser, self.history_floor);
         let pairs = [('(', ')'), ('[', ']'), ('{', '}')];
         if next && self.keys == CopyModeKeys::Vi {
-            let on_closing_bracket = lines
-                .get(self.cursor.row)
-                .and_then(|line| line.chars().nth(self.cursor.col))
+            let on_closing_bracket = lines.line(self.cursor.row).chars().nth(self.cursor.col)
                 .is_some_and(|character| pairs.iter().any(|(_, close)| *close == character));
             if on_closing_bracket {
                 self.match_bracket(parser, false);
                 return;
             }
         }
+        let line = lines.line(self.cursor.row);
         let Some((row, col, open, close, mut depth)) = (if next {
-            lines.get(self.cursor.row).and_then(|line| {
-                line.chars()
-                    .enumerate()
-                    .skip(self.cursor.col)
-                    .find_map(|(col, value)| {
-                        pairs.iter().find_map(|(open, close)| {
-                            (value == *open).then_some((self.cursor.row, col, *open, *close, 1))
-                        })
+            line.chars()
+                .enumerate()
+                .skip(self.cursor.col)
+                .find_map(|(col, value)| {
+                    pairs.iter().find_map(|(open, close)| {
+                        (value == *open).then_some((self.cursor.row, col, *open, *close, 1))
                     })
-            })
+                })
         } else {
-            lines.get(self.cursor.row).and_then(|line| {
-                line.chars()
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .enumerate()
-                    .take(self.cursor.col.saturating_add(1))
-                    .rev()
-                    .find_map(|(col, value)| {
-                        pairs.iter().find_map(|(open, close)| {
-                            (value == *close).then_some((self.cursor.row, col, *open, *close, 1))
-                        })
+            line.chars()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .enumerate()
+                .take(self.cursor.col.saturating_add(1))
+                .rev()
+                .find_map(|(col, value)| {
+                    pairs.iter().find_map(|(open, close)| {
+                        (value == *close).then_some((self.cursor.row, col, *open, *close, 1))
                     })
-            })
+                })
         }) else {
             return;
         };
         if next {
-            for (row_index, line) in lines.iter().enumerate().skip(row) {
+            for row_index in row..lines.len {
+                let line = lines.line(row_index);
                 let start = if row_index == row { col + 1 } else { 0 };
                 for (column, value) in line.chars().enumerate().skip(start) {
                     if value == open {
@@ -1858,9 +1842,9 @@ impl CopyModeState {
                 let end = if row_index == row {
                     col
                 } else {
-                    lines[row_index].chars().count()
+                    lines.line(row_index).chars().count()
                 };
-                for (column, value) in lines[row_index]
+                for (column, value) in lines.line(row_index)
                     .chars()
                     .collect::<Vec<_>>()
                     .into_iter()
@@ -1887,8 +1871,7 @@ impl CopyModeState {
     }
 
     fn move_prompt(&mut self, parser: &mut Parser, next: bool) {
-        let (history, live) = self.history_rows(parser);
-        let lines = history.into_iter().chain(live).collect::<Vec<_>>();
+        let mut lines = CopyLines::new(parser, self.history_floor);
         let is_prompt = |line: &str| {
             let trimmed = line.trim_start();
             trimmed.starts_with("$ ")
@@ -1899,11 +1882,11 @@ impl CopyModeState {
                 || trimmed.ends_with("> ")
         };
         let found = if next {
-            ((self.cursor.row.saturating_add(1))..lines.len()).find(|row| is_prompt(&lines[*row]))
+            ((self.cursor.row.saturating_add(1))..lines.len).find(|row| is_prompt(lines.line(*row)))
         } else {
             (0..self.cursor.row)
                 .rev()
-                .find(|row| is_prompt(&lines[*row]))
+                .find(|row| is_prompt(lines.line(*row)))
         };
         if let Some(row) = found {
             self.cursor.row = row;
@@ -2104,11 +2087,10 @@ impl CopyModeState {
             return;
         }
         let ignore_case = search_is_lowercase(&search);
-        let (history, live) = self.history_rows(parser);
-        let lines = history.into_iter().chain(live).collect::<Vec<_>>();
+        let mut lines = CopyLines::new(parser, self.history_floor);
         let current = self.cursor;
         let found = if forward {
-            let first_pass = (current.row..lines.len()).find_map(|row| {
+            let first_pass = (current.row..lines.len).find_map(|row| {
                 let start = if row == current.row {
                     if self.keys == CopyModeKeys::Vi {
                         current.col.saturating_add(1)
@@ -2118,14 +2100,15 @@ impl CopyModeState {
                 } else {
                     0
                 };
-                let offset = char_to_byte_offset(&lines[row], start);
+                let line = lines.line(row);
+                let offset = char_to_byte_offset(line, start);
                 if regex {
-                    crate::server::copy_mode_regex_find(&search, &lines[row][offset..], ignore_case)
+                    crate::server::copy_mode_regex_find(&search, &line[offset..], ignore_case)
                         .map(|(match_start, match_end)| {
                             (row, offset + match_start, offset + match_end)
                         })
                 } else {
-                    Self::literal_find(&lines[row][offset..], &search, ignore_case).map(
+                    Self::literal_find(&line[offset..], &search, ignore_case).map(
                         |(match_start, match_end)| (row, offset + match_start, offset + match_end),
                     )
                 }
@@ -2134,10 +2117,10 @@ impl CopyModeState {
                 first_pass.or_else(|| {
                     (0..=current.row).find_map(|row| {
                         if regex {
-                            crate::server::copy_mode_regex_find(&search, &lines[row], ignore_case)
+                            crate::server::copy_mode_regex_find(&search, lines.line(row), ignore_case)
                                 .map(|(match_start, match_end)| (row, match_start, match_end))
                         } else {
-                            Self::literal_find(&lines[row], &search, ignore_case)
+                            Self::literal_find(lines.line(row), &search, ignore_case)
                                 .map(|(match_start, match_end)| (row, match_start, match_end))
                         }
                     })
@@ -2147,30 +2130,31 @@ impl CopyModeState {
             }
         } else {
             let first_pass = (0..=current.row).rev().find_map(|row| {
+                let line = lines.line(row);
                 let end = if row == current.row {
-                    char_to_byte_offset(&lines[row], current.col)
+                    char_to_byte_offset(line, current.col)
                 } else {
-                    lines[row].len()
+                    line.len()
                 };
                 if regex {
-                    Self::regex_find_last(&lines[row][..end], &search)
+                    Self::regex_find_last(&line[..end], &search)
                         .map(|(match_start, match_end)| (row, match_start, match_end))
                 } else {
-                    Self::literal_find_last(&lines[row][..end], &search, ignore_case)
+                    Self::literal_find_last(&line[..end], &search, ignore_case)
                         .map(|(match_start, match_end)| (row, match_start, match_end))
                 }
             });
             if self.wrap_search {
                 first_pass.or_else(|| {
-                    ((current.row + 1)..lines.len())
+                    ((current.row + 1)..lines.len)
                         .rev()
                         .chain(std::iter::once(current.row))
                         .find_map(|row| {
                             if regex {
-                                Self::regex_find_last(&lines[row], &search)
+                                Self::regex_find_last(lines.line(row), &search)
                                     .map(|(match_start, match_end)| (row, match_start, match_end))
                             } else {
-                                Self::literal_find_last(&lines[row], &search, ignore_case)
+                                Self::literal_find_last(lines.line(row), &search, ignore_case)
                                     .map(|(match_start, match_end)| (row, match_start, match_end))
                             }
                         })
@@ -2180,8 +2164,8 @@ impl CopyModeState {
             }
         };
         if let Some((row, byte_col, match_end)) = found {
-            let match_col = lines[row][..byte_col].chars().count();
-            let match_end_col = lines[row][..match_end].chars().count();
+            let match_col = lines.line(row)[..byte_col].chars().count();
+            let match_end_col = lines.line(row)[..match_end].chars().count();
             self.cursor = CopyPosition {
                 row,
                 col: if forward && self.keys == CopyModeKeys::Emacs {
@@ -2219,60 +2203,29 @@ impl CopyModeState {
         parser.screen_mut().set_scrollback(self.scroll_offset);
     }
 
-    fn history_rows(&self, parser: &mut Parser) -> (Vec<String>, Vec<String>) {
-        let (mut history, mut live) = history_rows(parser);
-        let floor = self.history_floor.min(history.len());
-        history.drain(..floor);
-        restore_tab_cells(&mut history, &mut live, &self.tab_lines);
-        (history, live)
-    }
-
     fn history_len(&self, parser: &Parser) -> usize {
         parser_history_len(parser).saturating_sub(self.history_floor)
     }
 
-    fn row_text(&self, parser: &mut Parser, row: usize) -> Option<String> {
-        let (live_rows, cols) = parser.screen().size();
+    fn row_text(&self, parser: &Parser, row: usize) -> Option<String> {
         let stored = parser_history_len(parser);
         let skipped = self.history_floor.min(stored);
-        let history = stored - skipped;
-        if row >= history.saturating_add(usize::from(live_rows.get())) {
-            return None;
-        }
-        if let Ok(index) = self.tab_lines.binary_search_by_key(&row, |(index, _)| *index) {
-            return Some(self.tab_lines[index].1.clone());
-        }
-        let saved = parser.screen().scrollback();
-        let text = if row < history {
-            parser.screen_mut().set_scrollback(stored - (row + skipped));
-            parser.screen().rows(0, cols.get()).next()
-        } else {
-            parser.screen_mut().set_scrollback(0);
-            parser.screen().rows(0, cols.get()).nth(row - history)
-        };
-        parser.screen_mut().set_scrollback(saved);
-        text
+        parser.screen().retained_row_copy_text(row + skipped)
     }
 
-    fn wrapped_rows(&self, parser: &mut Parser) -> Vec<bool> {
-        let (mut history, live) = wrapped_rows(parser);
-        let floor = self.history_floor.min(history.len());
-        history.drain(..floor);
-        history.extend(live);
-        history
+    fn row_wrapped(&self, parser: &Parser, row: usize) -> bool {
+        let floor = self.history_floor.min(parser_history_len(parser));
+        parser.screen().retained_row(row + floor).is_some_and(|row| row.wrapped)
     }
 
     fn move_word(&mut self, parser: &mut Parser, action: CopyAction, repeat: usize) {
-        let (history, live) = self.history_rows(parser);
-        let lines = history.into_iter().chain(live).collect::<Vec<_>>();
-        let wrapped = self.wrapped_rows(parser);
+        let mut lines = CopyLines::new(parser, self.history_floor);
         let mut position = self.cursor;
         for _ in 0..repeat {
             match action {
                 CopyAction::PreviousWord | CopyAction::PreviousSpace => {
                     position = previous_word(
-                        &lines,
-                        &wrapped,
+                        &mut lines,
                         position,
                         &self.word_separators,
                         matches!(action, CopyAction::PreviousSpace),
@@ -2285,7 +2238,7 @@ impl CopyModeState {
                 | CopyAction::NextSpace
                 | CopyAction::NextSpaceEnd => {
                     position = next_word(
-                        &lines,
+                        &mut lines,
                         position,
                         &self.word_separators,
                         matches!(action, CopyAction::NextSpace | CopyAction::NextSpaceEnd),
@@ -2311,18 +2264,15 @@ impl CopyModeState {
         } else {
             (self.cursor, anchor)
         };
-        let (history, live) = self.history_rows(parser);
-        let lines = history.into_iter().chain(live).collect::<Vec<_>>();
-        if start.row >= lines.len() {
+        if start.row >= self.total_rows(parser) {
             return Some(String::new());
         }
-        let end_row = end.row.min(lines.len().saturating_sub(1));
-        let wrapped = self.wrapped_rows(parser);
+        let end_row = end.row.min(self.bottom_row(parser));
         let mut output = String::new();
         if self.selection_mode == SelectionMode::Line {
-            for (offset, line) in lines[start.row..=end_row].iter().enumerate() {
-                output.push_str(line);
-                if start.row + offset != end_row {
+            for row in start.row..=end_row {
+                output.push_str(&self.row_text(parser, row).unwrap_or_default());
+                if row != end_row {
                     output.push('\n');
                 }
             }
@@ -2331,20 +2281,21 @@ impl CopyModeState {
         if self.rectangle {
             let from = start.col.min(end.col);
             let to = start.col.max(end.col).saturating_add(1);
-            for (offset, line) in lines[start.row..=end_row].iter().enumerate() {
+            for row in start.row..=end_row {
+                let line = self.row_text(parser, row).unwrap_or_default();
                 let width = to.saturating_sub(from);
                 let segment = line.chars().skip(from).take(width).collect::<String>();
                 let missing = width.saturating_sub(segment.chars().count());
                 output.push_str(&segment);
                 output.extend(std::iter::repeat_n(' ', missing));
-                if start.row + offset != end_row {
+                if row != end_row {
                     output.push('\n');
                 }
             }
             return Some(output);
         }
-        for (offset, line) in lines[start.row..=end_row].iter().enumerate() {
-            let row = start.row + offset;
+        for row in start.row..=end_row {
+            let line = self.row_text(parser, row).unwrap_or_default();
             let from = if row == start.row { start.col } else { 0 };
             let to = if row == end.row {
                 if reversed && end.col == 0 {
@@ -2358,7 +2309,7 @@ impl CopyModeState {
                 line.chars().count()
             };
             output.extend(line.chars().skip(from).take(to.saturating_sub(from)));
-            if row != end_row && wrapped.get(row) != Some(&true) {
+            if row != end_row && !self.row_wrapped(parser, row) {
                 output.push('\n');
             }
         }
@@ -2394,25 +2345,39 @@ pub(crate) fn history_rows(parser: &mut Parser) -> (Vec<String>, Vec<String>) {
     (history, live)
 }
 
-fn wrapped_rows(parser: &mut Parser) -> (Vec<bool>, Vec<bool>) {
-    let saved = parser.screen().scrollback();
-    let rows = parser.screen().size().0;
-    parser.screen_mut().set_scrollback(usize::MAX);
-    let max_scroll = parser.screen().scrollback();
-    let page_rows = usize::from(rows.get()).max(1);
-    let mut history = Vec::with_capacity(max_scroll);
-    let mut start = 0;
-    while start < max_scroll {
-        let offset = max_scroll - start;
-        parser.screen_mut().set_scrollback(offset);
-        let take = offset.min(page_rows);
-        history.extend((0..take).map(|row| parser.screen().row_wrapped(row as u16)));
-        start += take;
+struct CopyLines<'a> {
+    parser: &'a Parser,
+    floor: usize,
+    len: usize,
+    cached_row: usize,
+    cached_text: String,
+}
+
+impl<'a> CopyLines<'a> {
+    fn new(parser: &'a Parser, history_floor: usize) -> Self {
+        let stored = parser_history_len(parser);
+        let floor = history_floor.min(stored);
+        Self {
+            parser,
+            floor,
+            len: stored - floor + usize::from(parser.screen().size().0.get()),
+            cached_row: usize::MAX,
+            cached_text: String::new(),
+        }
     }
-    parser.screen_mut().set_scrollback(0);
-    let live = (0..rows.get()).map(|row| parser.screen().row_wrapped(row)).collect();
-    parser.screen_mut().set_scrollback(saved);
-    (history, live)
+
+    fn line(&mut self, row: usize) -> &str {
+        if self.cached_row != row {
+            self.cached_row = row;
+            self.cached_text = self.parser.screen().retained_row_copy_text(row + self.floor)
+                .unwrap_or_default();
+        }
+        &self.cached_text
+    }
+
+    fn wrapped(&self, row: usize) -> bool {
+        self.parser.screen().retained_row(row + self.floor).is_some_and(|row| row.wrapped)
+    }
 }
 
 fn line_char(line: &str, col: usize) -> Option<char> {
@@ -2426,76 +2391,12 @@ fn char_to_byte_offset(line: &str, col: usize) -> usize {
         .unwrap_or(line.len())
 }
 
-fn tab_lines(raw_output: &[u8]) -> Vec<(usize, String)> {
-    raw_terminal_lines(raw_output)
-        .into_iter()
-        .enumerate()
-        .filter(|(_, line)| line.contains('\t'))
-        .collect()
-}
-
-fn restore_tab_cells(history: &mut [String], live: &mut [String], tab_lines: &[(usize, String)]) {
-    for (index, raw_line) in tab_lines {
-        if let Some(line) = history.get_mut(*index) {
-            line.clone_from(raw_line);
-        } else if let Some(line) = live.get_mut(index.saturating_sub(history.len())) {
-            line.clone_from(raw_line);
-        }
-    }
-}
-
-fn raw_terminal_lines(raw_output: &[u8]) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    let mut index = 0;
-    while index < raw_output.len() {
-        let byte = raw_output[index];
-        if byte == 0x1b {
-            index += 1;
-            if raw_output.get(index) == Some(&b']') {
-                index += 1;
-                while index < raw_output.len()
-                    && raw_output[index] != 0x07
-                    && !(raw_output[index] == 0x1b && raw_output.get(index + 1) == Some(&b'\\'))
-                {
-                    index += 1;
-                }
-                if raw_output.get(index) == Some(&0x1b) {
-                    index += 2;
-                } else {
-                    index += 1;
-                }
-            } else {
-                while index < raw_output.len() && !(0x40..=0x7e).contains(&raw_output[index]) {
-                    index += 1;
-                }
-                index += usize::from(index < raw_output.len());
-            }
-            continue;
-        }
-        match byte {
-            b'\n' => lines.push(String::new()),
-            // PTYs commonly translate LF to CRLF. Keep the accumulated text
-            // and let the following LF create the row; a full cursor-aware
-            // replay handles explicit carriage-return redraws separately.
-            b'\r' => {}
-            0x20..=0x7e | b'\t' => lines
-                .last_mut()
-                .expect("at least one raw line")
-                .push(byte as char),
-            _ => {}
-        }
-        index += 1;
-    }
-    lines
-}
-
 fn is_separator(character: char, separators: &str) -> bool {
     !character.is_whitespace() && separators.contains(character)
 }
 
 fn previous_word(
-    lines: &[String],
-    wrapped: &[bool],
+    lines: &mut CopyLines<'_>,
     mut position: CopyPosition,
     separators: &str,
     spaces: bool,
@@ -2503,18 +2404,18 @@ fn previous_word(
     keys: CopyModeKeys,
 ) -> CopyPosition {
     let separators = if spaces { "" } else { separators };
-    position.col = position.col.min(lines[position.row].chars().count());
+    position.col = position.col.min(lines.line(position.row).chars().count());
 
     let mut word_is_letters = None;
     if already
-        || position.col >= lines[position.row].chars().count()
-        || line_char(&lines[position.row], position.col)
+        || position.col >= lines.line(position.row).chars().count()
+        || line_char(lines.line(position.row), position.col)
             .is_some_and(|character| character.is_whitespace())
     {
         loop {
             if position.col > 0 {
                 position.col -= 1;
-                if let Some(character) = line_char(&lines[position.row], position.col)
+                if let Some(character) = line_char(lines.line(position.row), position.col)
                     .filter(|character| !character.is_whitespace())
                 {
                     word_is_letters = Some(!is_separator(character, separators));
@@ -2522,10 +2423,10 @@ fn previous_word(
                 }
             } else if position.row > 0 {
                 position.row -= 1;
-                position.col = lines[position.row].chars().count();
+                position.col = lines.line(position.row).chars().count();
                 if keys == CopyModeKeys::Emacs
                     && position.col > 0
-                    && line_char(&lines[position.row], position.col - 1)
+                    && line_char(lines.line(position.row), position.col - 1)
                         .is_none_or(|character| character.is_whitespace())
                 {
                     word_is_letters = Some(false);
@@ -2536,7 +2437,7 @@ fn previous_word(
             }
         }
     } else if let Some(character) =
-        line_char(&lines[position.row], position.col).filter(|character| !character.is_whitespace())
+        line_char(lines.line(position.row), position.col).filter(|character| !character.is_whitespace())
     {
         word_is_letters = Some(!is_separator(character, separators));
     }
@@ -2547,16 +2448,16 @@ fn previous_word(
     loop {
         let old = position;
         if position.col == 0 {
-            if position.row == 0 || wrapped.get(position.row - 1) != Some(&true) {
+            if position.row == 0 || !lines.wrapped(position.row - 1) {
                 return old;
             }
             position.row -= 1;
-            position.col = lines[position.row].chars().count();
+            position.col = lines.line(position.row).chars().count();
         }
         if position.col > 0 {
             position.col -= 1;
         }
-        let Some(character) = line_char(&lines[position.row], position.col) else {
+        let Some(character) = line_char(lines.line(position.row), position.col) else {
             return old;
         };
         if character.is_whitespace() || word_is_letters != !is_separator(character, separators) {
@@ -2565,12 +2466,12 @@ fn previous_word(
     }
 }
 
-fn next_position(lines: &[String], position: &mut CopyPosition) -> bool {
-    let width = lines[position.row].chars().count();
+fn next_position(lines: &mut CopyLines<'_>, position: &mut CopyPosition) -> bool {
+    let width = lines.line(position.row).chars().count();
     if position.col < width {
         position.col += 1;
         true
-    } else if position.row + 1 < lines.len() {
+    } else if position.row + 1 < lines.len {
         position.row += 1;
         position.col = 0;
         true
@@ -2580,7 +2481,7 @@ fn next_position(lines: &[String], position: &mut CopyPosition) -> bool {
 }
 
 fn next_word(
-    lines: &[String],
+    lines: &mut CopyLines<'_>,
     mut position: CopyPosition,
     separators: &str,
     spaces: bool,
@@ -2589,14 +2490,14 @@ fn next_word(
 ) -> CopyPosition {
     let separators = if spaces { "" } else { separators };
     if end && keys == CopyModeKeys::Vi {
-        let width = lines[position.row].chars().count();
+        let width = lines.line(position.row).chars().count();
         if position.col + 1 >= width
-            && line_char(&lines[position.row], position.col)
+            && line_char(lines.line(position.row), position.col)
                 .is_some_and(|character| !character.is_whitespace())
         {
             return position;
         }
-        if line_char(&lines[position.row], position.col)
+        if line_char(lines.line(position.row), position.col)
             .is_some_and(|character| !character.is_whitespace())
         {
             let _ = next_position(lines, &mut position);
@@ -2605,7 +2506,7 @@ fn next_word(
 
     if end {
         loop {
-            let Some(character) = line_char(&lines[position.row], position.col) else {
+            let Some(character) = line_char(lines.line(position.row), position.col) else {
                 if !next_position(lines, &mut position) {
                     return position;
                 }
@@ -2618,7 +2519,7 @@ fn next_word(
                 continue;
             }
             let separator = is_separator(character, separators);
-            while let Some(character) = line_char(&lines[position.row], position.col) {
+            while let Some(character) = line_char(lines.line(position.row), position.col) {
                 if character.is_whitespace() || is_separator(character, separators) != separator {
                     break;
                 }
@@ -2634,7 +2535,7 @@ fn next_word(
     }
 
     loop {
-        let Some(character) = line_char(&lines[position.row], position.col) else {
+        let Some(character) = line_char(lines.line(position.row), position.col) else {
             if !next_position(lines, &mut position) {
                 return position;
             }
@@ -2642,7 +2543,7 @@ fn next_word(
         };
         if !character.is_whitespace() {
             let separator = is_separator(character, separators);
-            while let Some(character) = line_char(&lines[position.row], position.col) {
+            while let Some(character) = line_char(lines.line(position.row), position.col) {
                 if character.is_whitespace() || is_separator(character, separators) != separator {
                     break;
                 }
@@ -2652,7 +2553,7 @@ fn next_word(
             }
         }
         loop {
-            let Some(character) = line_char(&lines[position.row], position.col) else {
+            let Some(character) = line_char(lines.line(position.row), position.col) else {
                 if !next_position(lines, &mut position) {
                     return position;
                 }

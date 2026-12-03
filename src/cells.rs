@@ -42,6 +42,7 @@ pub(crate) fn display_width_of(chars: impl Iterator<Item = char>) -> usize {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn is_wide(character: char) -> bool {
     UnicodeWidthChar::width(character).is_some_and(|width| width >= 2)
 }
