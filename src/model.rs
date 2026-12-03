@@ -812,6 +812,15 @@ fn frozen_copy_source_rewraps_text_for_a_narrow_target() {
     assert!(screen.retained_row(0).unwrap().wrapped);
 }
 
+#[cfg(test)]
+#[test]
+fn frozen_copy_source_does_not_hide_text_behind_trailing_empty_rows() {
+    let mut source = PaneTerminal::new(Size::new(18, 4), 0);
+    source.feed(b"visible");
+    let copy = CopySource::new(&source, Size::new(8, 2));
+    assert_eq!(copy.parser.screen().contents(), "visible");
+}
+
 pub(crate) struct Window {
     pub id: u64,
     pub index: u32,
