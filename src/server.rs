@@ -1086,6 +1086,7 @@ struct ServerState {
     environment: HashMap<String, Option<String>>,
     socket_path: Option<PathBuf>,
     pane_pipes: HashMap<u64, PanePipe>,
+    pipe_bytes: std::sync::OnceLock<Arc<AtomicUsize>>,
     #[cfg_attr(not(test), allow(dead_code, reason = "internal bootstrap has no wire caller yet"))]
     observation: std::sync::OnceLock<Admission>,
     clients: HashMap<u64, AttachedClient>,
@@ -1293,10 +1294,15 @@ struct Buffer {
     created: i64,
 }
 
+const PIPE_PANE_LIMIT: usize = 8 * 1024 * 1024;
+const PIPE_DAEMON_LIMIT: usize = 64 * 1024 * 1024;
+
 struct PanePipe {
-    sender: std::sync::mpsc::Sender<Vec<u8>>,
+    sender: std::sync::mpsc::Sender<PipePayload>,
     open: Arc<AtomicBool>,
     writer: UnixStream,
+    pending: Arc<AtomicUsize>,
+    total: Arc<AtomicUsize>,
 }
 
 impl PanePipe {
@@ -1305,7 +1311,47 @@ impl PanePipe {
     }
 
     fn close(&self) {
+        self.open.store(false, Ordering::Release);
         let _ = self.writer.shutdown(Shutdown::Write);
+    }
+
+    fn send(&self, bytes: &[u8]) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        let charge = bytes.len() + 2 * size_of::<PipePayload>();
+        let Some(pane) = PipeReservation::take(&self.pending, charge, PIPE_PANE_LIMIT) else {
+            return false;
+        };
+        let Some(daemon) = PipeReservation::take(&self.total, charge, PIPE_DAEMON_LIMIT) else {
+            return false;
+        };
+        self.sender.send(PipePayload { bytes: bytes.into(), _reservations: [pane, daemon] }).is_ok()
+    }
+}
+
+struct PipePayload {
+    bytes: Box<[u8]>,
+    _reservations: [PipeReservation; 2],
+}
+
+struct PipeReservation {
+    used: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl PipeReservation {
+    fn take(used: &Arc<AtomicUsize>, bytes: usize, limit: usize) -> Option<Self> {
+        used.try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+            pending.checked_add(bytes).filter(|&next| next <= limit)
+        }).ok()?;
+        Some(Self { used: Arc::clone(used), bytes })
+    }
+}
+
+impl Drop for PipeReservation {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 
@@ -1878,6 +1924,7 @@ impl ServerState {
                 .collect(),
             socket_path: None,
             pane_pipes: HashMap::new(),
+            pipe_bytes: std::sync::OnceLock::new(),
             observation: std::sync::OnceLock::new(),
             clients: HashMap::new(),
             next_client_id: 0,
@@ -7261,12 +7308,12 @@ impl ServerState {
             .map_err(|error| format!("pipe-pane: {error}"))?;
         let open = Arc::new(AtomicBool::new(true));
         let writer_open = Arc::clone(&open);
-        let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (sender, receiver) = std::sync::mpsc::channel::<PipePayload>();
         thread::Builder::new()
             .name(format!("tm-pipe-{pane_id}"))
             .spawn(move || {
-                while let Ok(bytes) = receiver.recv() {
-                    if stdin.write_all(&bytes).is_err() {
+                while let Ok(payload) = receiver.recv() {
+                    if stdin.write_all(&payload.bytes).is_err() {
                         break;
                     }
                 }
@@ -7274,7 +7321,13 @@ impl ServerState {
                 let _ = stdin.shutdown(Shutdown::Write);
             })
             .map_err(|error| format!("pipe-pane: {error}"))?;
-        self.pane_pipes.insert(pane_id, PanePipe { sender, open, writer });
+        self.pane_pipes.insert(pane_id, PanePipe {
+            sender,
+            open,
+            writer,
+            pending: Arc::new(AtomicUsize::new(0)),
+            total: Arc::clone(self.pipe_bytes.get_or_init(Arc::default)),
+        });
         Ok(String::new())
     }
 
@@ -12016,16 +12069,11 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
                 match reader.read(&mut buffer) {
                     Ok(0) => break true,
                     Ok(length) => {
-                        let mut pipe_payload = None;
                         if let Ok(mut state) = shared.lock() {
                             let mut updated = false;
                             let mut focus_changed = false;
                             let mut audible_bell = false;
                             let mut redraws_chrome = false;
-                            let pipe = state
-                                .pane_pipes
-                                .get(&pane_id)
-                                .map(|pipe| pipe.sender.clone());
                             let mut panes = state
                                 .sessions
                                 .iter_mut()
@@ -12115,9 +12163,10 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
                                 } else {
                                     state.mark_pane_output_dirty();
                                 }
-                                if let Some(pipe) = pipe {
-                                    pipe_payload =
-                                        Some((pipe, buffer[..length].to_vec()));
+                                if state.pane_pipes.get(&pane_id).is_some_and(|pipe| !pipe.send(&buffer[..length]))
+                                    && let Some(pipe) = state.pane_pipes.remove(&pane_id)
+                                {
+                                    pipe.close();
                                 }
                             }
                             if !updated {
@@ -12125,9 +12174,6 @@ fn spawn_reader(shared: SharedState, pane_id: u64, pid: libc::pid_t, incarnation
                             }
                         } else {
                             break false;
-                        }
-                        if let Some((pipe, bytes)) = pipe_payload {
-                            let _ = pipe.send(bytes);
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
