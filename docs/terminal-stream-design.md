@@ -457,6 +457,9 @@ fit after the visible grids, overlap and scratch. `SnapshotBegin` announces
 it and the snapshot contains only the newest rows that fit. History-policy
 and resize records carry the recalculated effective limit, including on
 resume. Narrowing a replica also clips retained rows to the new width.
+On resize, a larger history allowance is in effect before rows can be
+pushed into history; a smaller allowance trims only after the grid can
+pull rows back onto the screen.
 Increasing the effective limit makes room for future output; it does not
 recover discarded rows. These changes do not trim the producing pane.
 A visible grid that cannot fit even with zero history gets `Budget`; a

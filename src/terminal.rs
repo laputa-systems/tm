@@ -91,6 +91,15 @@ impl PaneTerminal {
         self.history_floor = self.history_floor.min(screen.scrollback_len());
     }
 
+    pub(crate) fn resize_replica(&mut self, size: Size, history_limit: usize) {
+        let previous = self.parser.screen().primary_scrollback_capacity();
+        if history_limit > previous {
+            self.limit_replica_history(history_limit);
+        }
+        self.apply_control(TerminalControl::Resize(size));
+        self.limit_replica_history(history_limit);
+    }
+
     pub(crate) fn apply_control(&mut self, control: TerminalControl) {
         match control {
             TerminalControl::Resize(size) => {
