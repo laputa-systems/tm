@@ -16,6 +16,33 @@ pub struct Row {
 
 impl Row {
     #[cfg(feature = "std")]
+    pub(crate) fn charge_retained(&self, budget: &mut crate::checkpoint::RetainedBudget) -> Option<()> {
+        use core::mem::size_of;
+        const ARC_HEADER: usize = 2 * size_of::<usize>();
+        budget.charge_shared(
+            Arc::as_ptr(&self.cells),
+            ARC_HEADER + size_of::<Vec<crate::Cell>>() + self.cells.capacity() * size_of::<crate::Cell>(),
+        )?;
+        if let Some(links) = &self.links {
+            budget.charge(size_of::<Links>())?;
+            budget.charge(links.cells.capacity() * size_of::<(u16, Arc<String>)>())?;
+            budget.charge(links.tabs.capacity() * size_of::<(u16, u16)>())?;
+            for (_, link) in &links.cells {
+                Self::charge_link(link, budget)?;
+            }
+        }
+        Some(())
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn charge_link(link: &Arc<String>, budget: &mut crate::checkpoint::RetainedBudget) -> Option<()> {
+        budget.charge_shared(
+            Arc::as_ptr(link),
+            2 * core::mem::size_of::<usize>() + core::mem::size_of::<String>() + link.capacity(),
+        )
+    }
+
+    #[cfg(feature = "std")]
     pub(crate) fn encode_checkpoint(&self, out: &mut crate::checkpoint::Encoder) -> Option<()> {
         out.short(self.cols())?;
         out.byte(u8::from(self.wrapped))?;

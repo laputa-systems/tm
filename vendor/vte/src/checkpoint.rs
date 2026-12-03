@@ -3,6 +3,11 @@ use super::{params, Parser, State, MAX_INTERMEDIATES, MAX_OSC_PARAMS};
 const MAX_OSC_BYTES: usize = 32 * 1024 * 1024;
 
 impl<const N: usize> Parser<N> {
+    /// Capacity of the heap buffer used for an incomplete OSC.
+    pub fn continuation_capacity(&self) -> usize {
+        self.osc_raw.capacity()
+    }
+
     /// Encodes continuation fields for the pinned vte 0.15 checkpoint schema.
     /// Returns false without writing if the OSC payload exceeds its bound.
     pub fn encode_continuation(&self, out: &mut Vec<u8>) -> bool {

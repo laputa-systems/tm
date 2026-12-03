@@ -1,7 +1,38 @@
 use crate::{attrs::Attrs, Color};
+use std::collections::HashSet;
 
 pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CELLS: usize = 3 * 1024 * 1024;
+
+pub(crate) struct RetainedBudget {
+    remaining: usize,
+    seen: HashSet<usize>,
+}
+
+impl RetainedBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { remaining: limit, seen: HashSet::new() }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    pub(crate) fn charge(&mut self, bytes: usize) -> Option<()> {
+        self.remaining = self.remaining.checked_sub(bytes)?;
+        Some(())
+    }
+
+    pub(crate) fn charge_shared<T>(&mut self, ptr: *const T, bytes: usize) -> Option<()> {
+        let address = ptr.addr();
+        if !self.seen.contains(&address) {
+            self.charge(bytes)?;
+            self.charge(4 * core::mem::size_of::<usize>())?;
+            self.seen.insert(address);
+        }
+        Some(())
+    }
+}
 
 pub(crate) struct Encoder<'a> {
     sink: &'a mut dyn FnMut(&[u8]) -> Option<()>,

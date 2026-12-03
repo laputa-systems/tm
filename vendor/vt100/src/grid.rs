@@ -32,6 +32,22 @@ pub enum Scrollback {
 
 impl Grid {
     #[cfg(feature = "std")]
+    pub(crate) fn charge_retained(&self, budget: &mut crate::checkpoint::RetainedBudget) -> Option<()> {
+        let row_size = core::mem::size_of::<crate::row::Row>();
+        budget.charge(self.rows.capacity() * row_size)?;
+        for row in &self.rows {
+            row.charge_retained(budget)?;
+        }
+        if let Some(history) = &self.scrollback {
+            budget.charge(history.rows.capacity() * row_size)?;
+            for row in &history.rows {
+                row.charge_retained(budget)?;
+            }
+        }
+        Some(())
+    }
+
+    #[cfg(feature = "std")]
     pub(crate) fn encode_checkpoint(&self, out: &mut crate::checkpoint::Encoder) -> Option<()> {
         for value in [
             self.size.rows(), self.size.cols(), self.pos.row, self.pos.col,
