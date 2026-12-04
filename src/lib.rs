@@ -7,6 +7,7 @@ mod colour;
 mod command;
 mod config;
 mod copy_mode;
+mod help;
 mod model;
 mod options;
 #[doc(hidden)]
@@ -42,11 +43,15 @@ pub fn run(arguments: Vec<String>) -> ExitCode {
         .first()
         .is_some_and(|arg| arg == "-V" || arg == "--version")
     {
-        println!("tm {}", env!("CARGO_PKG_VERSION"));
+        help::print_version();
         return ExitCode::SUCCESS;
     }
     match command::parse(&arguments).and_then(client::run) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if command::is_help_request(&error) => {
+            help::print();
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("tm: {error}");
             ExitCode::FAILURE
