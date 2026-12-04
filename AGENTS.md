@@ -7,6 +7,7 @@ Unix terminal multiplexer. Build with `make build`, test with `make test`, and c
 - PTY tests synchronize on fixture markers or terminal state, not settle sleeps. See [PTY tests](docs/ptytest.md).
 - Attach rendering waits for state revisions and suppresses unchanged frames. See [performance](docs/performance.md).
 - The behavior contract against tmux 3.8 is in the [parity matrix](docs/parity.md).
+- Terminal state, rendering and the pane observer stream: [terminal stream design](docs/terminal-stream-design.md).
 - Current and future work is in [the roadmap](docs/roadmap.md); its Status is the only handoff.
 
 Build and release targets are in [release](docs/release.md).
@@ -24,5 +25,5 @@ Build and release targets are in [release](docs/release.md).
 - Terminal bytes, attached client and PTY lifecycle: `tests/attached_client_pty.rs`, `tests/terminal_corpus.rs`, `tests/terminal_bounds.rs`, `tests/tmux_liveness.rs`, `tests/tmux_input.rs`.
 - Compiled settings and bindings: `tests/tmux_config_compat.rs`, `tests/tmux_bindings.rs`. There is no public library API or persistent configuration file; the daemon log and socket are local runtime artifacts.
 - Performance workload: `make perf` (`benches/tm_performance.rs`): full and incremental attach rendering, 16 ms and 32 KiB budgets in [performance](docs/performance.md). CI does not run it; run it for changes to rendering or the attach path.
-- Vendored trees: none. The tmux 3.8 reference is built from `tests/reference/PROVENANCE` (upstream tarball and SHA-256).
-- Components (about 32k lines in `src/`, 22k in `tests/`; the tickets split them): command and protocol (`command.rs`, `protocol.rs`, 4.1k); server and topology (`server.rs` 20.5k, `model.rs`); terminal and rendering (`pty.rs`, `terminal.rs`, `cells.rs`, `capture.rs`); copy and input (`copy_mode.rs`, `config.rs`, `options.rs`); harness and parity (`tests/support`).
+- Vendored trees: `vendor/vt100` and `vendor/vte`, patched crates.io copies recorded in each `PROVENANCE.md`. The tmux 3.8 reference is built from `tests/reference/PROVENANCE` (upstream tarball and SHA-256).
+- Components (about 32k lines in `src/`, 22k in `tests/`; the tickets split them): command and protocol (`command.rs`, `protocol.rs`, 4.1k); server and topology (`server.rs` 20.0k, `model.rs`); terminal and rendering (`pty.rs`, `terminal.rs`, `cells.rs`, `capture.rs`); copy and input (`copy_mode.rs`, `config.rs`, `options.rs`); harness and parity (`tests/support`).

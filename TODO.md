@@ -1,5 +1,5 @@
 Prefix: TMUX
-Next: 82
+Next: 85
 
 TMUX-1, TMUX-2, TMUX-3, TMUX-5, TMUX-6, TMUX-7, TMUX-8, TMUX-9, TMUX-10, TMUX-16, TMUX-29, TMUX-38, TMUX-39, TMUX-40, TMUX-50, TMUX-51, TMUX-52, TMUX-53, TMUX-54, TMUX-57, TMUX-55, TMUX-56, TMUX-58, and TMUX-59 are closed
 with tests and commits recorded in git history. TMUX-41, TMUX-42, and TMUX-43 are accepted as intentional differences
@@ -225,7 +225,7 @@ suites do not cover.
 ### TMUX-60 · P3 · server.rs holds 20k lines in one module and one impl
 
 - **Area:** Architecture
-- **Where:** `src/server.rs:1596-9987` (one `impl ServerState`, 488 functions), `src/server.rs:11739` (`execute_request_inner`, about 550 lines), `src/server.rs:15677-20206` (inline tests)
+- **Where:** `src/server.rs:1902` and `:15139` (`impl ServerState`), `src/server.rs:11434` (`execute_request_inner`), `src/server.rs:15240-19966` (inline `mod tests`)
 - **Problem:** 78% of the source is one file, so every change, review and conflict lands there, and helpers such as `copy_source_parser` are reused across unrelated paths without an owner (TMUX-58 and TMUX-59 grew that way). Cohesive clusters already exist: attached input and mouse (about 2378-3700), choose modes (about 3900-6200), prompt execution (about 4650-5200), buffers, options and environment (about 6226-6900), window and layout commands (about 7700-9000), rendering (about 9044-9980 and 10574-11720), the PTY reader (about 12292-12690) and the format engine (from 12732).
 - **Recommendation:** Move `mod tests` to `server/tests.rs`, then rendering to `server/render.rs` and the format engine to `server/format.rs`; child modules keep access to private `ServerState` fields, so the state needs no redesign.
 - **Fix with:** none
@@ -243,7 +243,7 @@ suites do not cover.
 ### TMUX-62 · P3 · A daemon crash leaves no trace, and transient errors end the daemon
 
 - **Area:** Operability
-- **Where:** `src/client.rs:194-196`, `src/server.rs:106-154`, `src/server.rs:148`, `src/server.rs:182`, `src/server.rs:387-396`, `src/client.rs:411-425`, `src/main.rs:13`
+- **Where:** `src/client.rs:194-196`, `src/server.rs:106-154`, `src/server.rs:148`, `src/server.rs:182`, `src/server.rs:387-396`, `src/client.rs:411-425`, `src/main.rs:4`
 - **Problem:** Panics abort and daemon stderr goes to /dev/null with no panic hook, so a crash loses every session and its message. The log is truncated at each start before the flock, so a racing second start truncates a live daemon's log. A transient accept error (EMFILE) or thread-spawn failure ends serve; descriptor exhaustion was reproduced by holding idle Unix socket connections until the daemon exited and sessions were lost. Attach errors returned early skip the client's screen restore. Non-UTF-8 argv aborts the client (SIGABRT, rc 134 from std::env::args()).
 - **Recommendation:** Install a panic hook that writes to the daemon log, open the log after the flock and in append mode, retry transient accept errors with descriptor-exhaustion regression coverage, restore the screen on every attach exit, and read argv with args_os.
 - **Fix with:** error-model
@@ -389,15 +389,6 @@ if it outlives the pipe. Reference: `cmd-pipe-pane.c` (close, replace, and
 write callback), `window.c` (destroy readiness and teardown), `server-fn.c`
 (pane kill and exit), `spawn.c` (respawn), and `server.c` (child reaping).
 
-### TMUX-83 · P4 · Match unsupported time directives across libc implementations
-
-- **Area:** Format parity
-- **Where:** `src/server.rs` `format_strftime`
-- **Problem:** Unsupported conversions such as `%Q` produce empty output with musl and are preserved literally by pinned tmux 3.8 on glibc. TMUX-82 retries rejected unterminated directives, not unknown conversion specifiers.
-- **Recommendation:** Establish the reference behavior across supported hosts before normalizing unsupported directives. Keep valid platform-specific directives and their arguments intact.
-- **Fix with:** reference-parity
-- **Effort:** S
-
 ### TMUX-84 · P3 · Render the scrolled source in cross-pane copy mode
 
 - **Area:** Copy mode
@@ -482,7 +473,7 @@ write callback), `window.c` (destroy readiness and teardown), `server-fn.c`
 ### TMUX-70 · P4 · Every build reports version 0.0.0
 
 - **Area:** Operability
-- **Where:** `Cargo.toml:3`, `src/main.rs:37`, `.github/workflows/release.yml:131`, `Makefile:54-56`
+- **Where:** `Cargo.toml:3`, `src/lib.rs:45`, `.github/workflows/release.yml:131`, `Makefile:54-56`
 - **Problem:** `tm -V` prints `tm 0.0.0` for every build; the only build identity is the `release-<sha>` tag, so an operator cannot tell which binary or protocol a daemon runs, and `make install` keeps no previous binary to roll back to.
 - **Recommendation:** Embed the git SHA and protocol version in `-V` output.
 - **Fix with:** none
@@ -496,3 +487,12 @@ write callback), `window.c` (destroy readiness and teardown), `server-fn.c`
 - **Recommendation:** Run suitable dependency and size analysis on a supported host and investigate actionable findings.
 - **Fix with:** none
 - **Effort:** M
+
+### TMUX-83 · P4 · Match unsupported time directives across libc implementations
+
+- **Area:** Format parity
+- **Where:** `src/server.rs` `format_strftime`
+- **Problem:** Unsupported conversions such as `%Q` produce empty output with musl and are preserved literally by pinned tmux 3.8 on glibc. TMUX-82 retries rejected unterminated directives, not unknown conversion specifiers.
+- **Recommendation:** Establish the reference behavior across supported hosts before normalizing unsupported directives. Keep valid platform-specific directives and their arguments intact.
+- **Fix with:** reference-parity
+- **Effort:** S
