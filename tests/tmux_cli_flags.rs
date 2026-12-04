@@ -4580,10 +4580,10 @@ mod modes {
         );
         for help in ["help", "-h", "--help"] {
             let output = pair.tm.run(&[help]);
-            assert!(!output.status.success(), "{help}");
-            assert!(output.stdout.is_empty(), "{help}");
+            assert!(output.status.success(), "{help}");
+            assert!(output.stderr.is_empty(), "{help}");
             assert!(
-                String::from_utf8_lossy(&output.stderr).starts_with("tm: usage: tm [-S socket]"),
+                String::from_utf8_lossy(&output.stdout).contains("\nUsage: tm [-S socket | -L label]"),
                 "{help}"
             );
         }

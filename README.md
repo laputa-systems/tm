@@ -103,6 +103,8 @@ Changed behavior:
   calling pane. A daemon started with `-S` from inside a pane no longer
   inherits the baseline profile unless `TM_SOCKET` names its own socket.
 
-Run `tm help` for the command summary. Report problems in the
+Run `tm -h` (or `tm help`, or `tm COMMAND --help`) for the complete reference: every command with
+its flags, an example for each, and the maintainer footer. After a command `-h` keeps tmux's
+meaning, so only `--help` works there. Command errors exit 1, as tmux does. Report problems in the
 [issue tracker](https://github.com/laputa-systems/tm/issues). The project is
 licensed under [MIT](LICENSE).

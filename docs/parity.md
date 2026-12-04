@@ -677,9 +677,10 @@ fails when a command arm in `src/command.rs` has no row.
 | `choose-client` | `-Z` | rejected | zoom the preview | C6c `tests/tmux_cli_flags.rs::modes_choose_commands_reject_flags_it_does_not_implement` | internal |
 | `choose-buffer` | `-G` | rejected | not a tmux 3.8 choose-buffer flag | C6c `tests/tmux_cli_flags.rs::modes_choose_commands_reject_flags_it_does_not_implement` | internal |
 | `choose-client` | `-G` | rejected | not a tmux 3.8 choose-client flag | C6c `tests/tmux_cli_flags.rs::modes_choose_commands_reject_flags_it_does_not_implement` | internal |
-| `help` | `(command)` | tm-only | prints tm's usage and exits nonzero; tmux 3.8 reports an unknown command | C6c `tests/tmux_cli_flags.rs::modes_tm_only_commands_and_aliases_are_unknown_to_the_reference` | internal |
-| `help` | `-h` | tm-only | prints tm's usage and exits nonzero; tmux prints its own usage | C6c `tests/tmux_cli_flags.rs::modes_tm_only_commands_and_aliases_are_unknown_to_the_reference` | internal |
-| `help` | `--help` | tm-only | prints tm's usage and exits nonzero; tmux rejects the option | C6c `tests/tmux_cli_flags.rs::modes_tm_only_commands_and_aliases_are_unknown_to_the_reference` | internal |
+| `help` | `(command)` | tm-only | prints tm's complete reference and the owned-tool footer and exits 0; tmux 3.8 reports an unknown command | C6c `tests/tmux_cli_flags.rs::modes_tm_only_commands_and_aliases_are_unknown_to_the_reference` | internal |
+| `help` | `-h` | tm-only | prints tm's complete reference and the owned-tool footer and exits 0; tmux prints its own usage and exits 1 | C6c `tests/tmux_cli_flags.rs::modes_tm_only_commands_and_aliases_are_unknown_to_the_reference` | internal |
+| `help` | `--help` | tm-only | prints tm's complete reference and the owned-tool footer and exits 0; tmux rejects the option | C6c `tests/tmux_cli_flags.rs::modes_tm_only_commands_and_aliases_are_unknown_to_the_reference` | internal |
+| `help` | `COMMAND --help` | tm-only | prints the same reference and exits 0 before any other argument is validated and without starting a server; after a command, `-h` keeps tmux's meaning | C6c `tests/help.rs::the_built_help_meets_the_contract` | internal |
 
 ## Baseline
 

@@ -11,6 +11,13 @@ pub(crate) struct Invocation {
     pub attach: bool,
 }
 
+/// The error `parse` returns when the arguments ask for the help; it is not a failure.
+const HELP_REQUESTED: &str = "help requested";
+
+pub(crate) fn is_help_request(error: &str) -> bool {
+    error == HELP_REQUESTED
+}
+
 pub(crate) fn parse(arguments: &[String]) -> Result<Invocation, String> {
     let mut index = 0;
     let mut explicit_socket = None;
@@ -121,8 +128,8 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Invocation, String> {
             scan_flags("kill-server", &arguments[index + 1..], "", 0)?;
             InvocationSpec::plain(Request::KillServer)
         }
-        Some("help" | "-h" | "--help") => return Err(usage().to_owned()),
-        Some(unknown) => return Err(format!("unknown command: {unknown}\n\n{}", usage())),
+        Some("help" | "-h" | "--help") => return Err(HELP_REQUESTED.to_owned()),
+        Some(unknown) => return Err(format!("unknown command: {unknown}; {}", crate::help::HINT)),
     };
 
     Ok(Invocation {
@@ -1282,6 +1289,9 @@ fn scan_flags<'a>(
             index += 1;
             break;
         }
+        if argument == "--help" {
+            return Err(HELP_REQUESTED.to_owned());
+        }
         let Some(letters) = argument.strip_prefix('-').filter(|letters| !letters.is_empty())
         else {
             break;
@@ -1372,10 +1382,6 @@ fn key_bytes(key: &str) -> Vec<u8> {
         }
         value => value.as_bytes().to_vec(),
     }
-}
-
-fn usage() -> &'static str {
-    "usage: tm [-S socket] [command]\n\ncommands: sessions/clients, new/split/new-pane/resize/swap/break/join/respawn, select/kill/rename, send-keys, capture-pane, copy-mode, choose-tree/choose-buffer/choose-client, buffers, options, run-shell, attach/detach/switch, kill-server"
 }
 
 #[cfg(test)]
