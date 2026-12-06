@@ -5,9 +5,9 @@ Sessions run in a local daemon and can stay open after you detach.
 
 ## Install
 
-Download a zip from [GitHub Releases](https://github.com/laputa-systems/tm/releases).
+Download a `.tar.xz` archive from [GitHub Releases](https://github.com/laputa-systems/tm/releases).
 The archives include macOS arm64 and statically linked Linux x86_64 and arm64
-binaries. Unzip the matching archive, rename its executable to `tm`, and put
+binaries. Extract the matching archive with `tar -xJf`, rename its executable to `tm`, and put
 it on your `PATH`.
 
 ## Use
