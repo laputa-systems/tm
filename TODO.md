@@ -54,9 +54,9 @@ suites do not cover.
 ### TMUX-18 · P3 · display-panes is a client overlay in tm and a pane mode in tmux
 
 - **Area:** Modes
-- **Where:** `src/server.rs` `enter_panes_mode`
-- **Problem:** tmux 3.8 puts the target pane in panes mode even with no client attached, and the mode zooms the pane. tm needs an attached client. `Request::DisplayPanes` still carries `source`, `no_zoom`, `no_mode`, and `kill_on_exit`, which the CLI can no longer set.
-- **Recommendation:** Drop the unused fields and rebuild the mode on the pane, then compare it with a raw-PTY attach.
+- **Where:** `src/server.rs` `enter_panes_mode`, `client_for_mode_target`
+- **Problem:** tmux 3.8 puts the target pane in panes mode even with no client attached, and the mode zooms the pane. tm needs an attached client and draws a client overlay. The unused `DisplayPanes` fields have been dropped; `-d`, `-k`, `-N`, `-s`, `-Z` and the template argument remain tm-only.
+- **Recommendation:** Rebuild the mode on the pane, then compare it with a raw-PTY attach.
 - **Fix with:** reference-parity
 - **Effort:** L
 
@@ -90,7 +90,7 @@ suites do not cover.
 ### TMUX-26 · P3 · Copy mode position indicator and copy formats differ from tmux
 
 - **Area:** Copy mode
-- **Where:** `src/server.rs` copy-mode rendering and format expansion
+- **Where:** `src/server/render.rs` copy-mode branch, `src/server.rs` `render_copy_mode_position` and format expansion
 - **Problem:** On an attached client, tmux 3.8 draws `HH:MM [0/n]` on the first row (the time of the top line); tm draws `[0/n]` only. `#{copy_cursor_y}` is the screen row in tmux (7 on an 8-row pane) and the history-absolute row in tm (30). `#{scroll_position}` is empty outside a mode in tmux and `0` in tm.
 - **Recommendation:** Port `copy-mode-position-format` with `top_line_time`, make `copy_cursor_y` viewport-relative, and print nothing for `scroll_position` outside a mode, each with a differential probe.
 - **Fix with:** reference-parity
@@ -162,7 +162,7 @@ suites do not cover.
 ### TMUX-35 · P3 · Two clients of different sizes on one session are drawn differently
 
 - **Area:** Rendering
-- **Where:** `src/server.rs` attach rendering
+- **Where:** `src/server.rs` attach sizing, `src/server/render.rs` attach drawing
 - **Problem:** With `window-size latest`, tmux draws a client larger than the window with a filler area and a client smaller than the window cropped; tm draws neither.
 - **Recommendation:** Render the window at its size inside the client, with tmux's filler and crop rules, and drop the `SharedSessionClientSizes` exclusion.
 - **Fix with:** reference-parity
@@ -225,61 +225,52 @@ suites do not cover.
 ### TMUX-60 · P3 · server.rs holds 20k lines in one module and one impl
 
 - **Area:** Architecture
-- **Where:** `src/server.rs:1902` and `:15139` (`impl ServerState`), `src/server.rs:11434` (`execute_request_inner`), `src/server.rs:15240-19966` (inline `mod tests`)
-- **Problem:** 78% of the source is one file, so every change, review and conflict lands there, and helpers such as `copy_source_parser` are reused across unrelated paths without an owner (TMUX-58 and TMUX-59 grew that way). Cohesive clusters already exist: attached input and mouse (about 2378-3700), choose modes (about 3900-6200), prompt execution (about 4650-5200), buffers, options and environment (about 6226-6900), window and layout commands (about 7700-9000), rendering (about 9044-9980 and 10574-11720), the PTY reader (about 12292-12690) and the format engine (from 12732).
-- **Recommendation:** Move `mod tests` to `server/tests.rs`, then rendering to `server/render.rs` and the format engine to `server/format.rs`; child modules keep access to private `ServerState` fields, so the state needs no redesign.
+- **Where:** `src/server.rs:1902` and `:15139` (`impl ServerState`), `src/server.rs:11434` (`execute_request_inner`), `src/server.rs:15240-19966` (inline `mod tests`), `src/server/render.rs` (extracted draw/encoder)
+- **Problem:** 54% of the 36,836 source lines are still in one file (19,966 in `server.rs`), so every change, review and conflict lands there, and helpers such as `copy_source_parser` are reused across unrelated paths without an owner (TMUX-58 and TMUX-59 grew that way). TS1 moved the attach draw and encoder to `src/server/render.rs` and TS6 added `src/server/observe.rs`; remaining clusters in `server.rs` are attached input and mouse (about 2736-3940), choose modes (about 4056-6240), prompt execution (about 4909-5240), buffers, options and environment (about 6505-7264), window and layout commands (new_window at 2181; about 7573-9350), rendering helpers (about 10407-11390), the PTY reader (about 12069-12225) and the format engine (from 12270).
+- **Recommendation:** Move `mod tests` to `server/tests.rs` and the format engine to `server/format.rs`; rendering already lives in `server/render.rs`; child modules keep access to private `ServerState` fields, so the state needs no redesign.
 - **Fix with:** none
 - **Effort:** M
 
 ### TMUX-61 · P3 · Option defaults and precedence live at each reader
 
 - **Area:** Config
-- **Where:** `src/options.rs:20-26`, `src/config.rs:4`, `src/server.rs:1609`, `src/server.rs:3637-3700`, `src/server.rs:10669-10679`, `src/server.rs:10777-10873`, `src/client.rs:264`, `src/client.rs:388`, `src/client.rs:432`
-- **Problem:** Options are `HashMap<String, String>`; `OptionSpec` has no default, so defaults for options outside `COMPILED_OPTIONS` are `unwrap_or` literals at read sites (the scrollbar style default appears twice), and parsing repeats at each read. Precedence differs: the copy-mode scrollbar hit test reads window then global options, while rendering reads pane, window, global, so a `set -p pane-scrollbars-style` draws a bar the mouse does not hit. The client derives terminal setup from compiled `terminal-features` in three places while the daemon renders with the live option (whether the sequences diverge in practice is unproven).
+- **Where:** `src/options.rs:24-28`, `src/config.rs:4`, `src/server.rs:3974-3983`, `src/server.rs:6783`, `src/server.rs:10496`, `src/server.rs:10631-10632`, `src/server.rs:10694-10695`, `src/client.rs:384-390`, `src/client.rs:507-514`, `src/client.rs:528-535`
+- **Problem:** Options are `HashMap<String, String>`; `OptionSpec` has no default, so defaults for options outside `COMPILED_OPTIONS` are `unwrap_or` literals at read sites (the scrollbar style default appears twice, at `server.rs:10632` and `:10695`), and parsing repeats at each read. Precedence differs: the copy-mode scrollbar hit test reads window then global options (`server.rs:3974-3983`), while rendering reads pane, window, global through `effective_pane_option` (`server.rs:10496`), so a `set -p pane-scrollbars-style` draws a bar the mouse does not hit. The client derives terminal setup from compiled `terminal-features` in three places (`client.rs:384`, `:508`, `:529`) while the daemon renders with the live option (whether the sequences diverge in practice is unproven).
 - **Recommendation:** Give `OptionSpec` a default, resolve through one effective-option function with typed accessors, and have the client take terminal features from the daemon on attach.
 - **Fix with:** single-source-of-truth
 - **Effort:** L
 
-### TMUX-62 · P3 · A daemon crash leaves no trace, and transient errors end the daemon
+### TMUX-62 · P3 · A daemon crash leaves no trace, and the log truncates before the flock
 
 - **Area:** Operability
-- **Where:** `src/client.rs:194-196`, `src/server.rs:106-154`, `src/server.rs:148`, `src/server.rs:182`, `src/server.rs:387-396`, `src/client.rs:411-425`, `src/main.rs:4`
-- **Problem:** Panics abort and daemon stderr goes to /dev/null with no panic hook, so a crash loses every session and its message. The log is truncated at each start before the flock, so a racing second start truncates a live daemon's log. A transient accept error (EMFILE) or thread-spawn failure ends serve; descriptor exhaustion was reproduced by holding idle Unix socket connections until the daemon exited and sessions were lost. Attach errors returned early skip the client's screen restore. Non-UTF-8 argv aborts the client (SIGABRT, rc 134 from std::env::args()).
-- **Recommendation:** Install a panic hook that writes to the daemon log, open the log after the flock and in append mode, retry transient accept errors with descriptor-exhaustion regression coverage, restore the screen on every attach exit, and read argv with args_os.
+- **Where:** `src/main.rs:4`, `src/lib.rs:30-31`, `src/server.rs:207-250`, `src/server.rs:268-283`
+- **Problem:** Panics abort and daemon stderr goes to /dev/null with no panic hook, so a crash loses every session and its message. The log is truncated at each start before the flock (`DaemonLog::create` at `server.rs:214` in `run_daemon` before `run_daemon_inner` takes the lock at `:283`), so a racing second start truncates a live daemon's log. Non-UTF-8 argv aborts the client (SIGABRT, rc 134 from `std::env::args()` at `main.rs:4`).
+- **Recommendation:** Install a panic hook that writes to the daemon log, open the log after the flock and in append mode, and read argv with args_os.
 - **Fix with:** error-model
-- **Effort:** S
-
-### TMUX-63 · P3 · A pipe-pane helper that stops reading freezes the pane until killed
-
-- **Area:** Concurrency
-- **Where:** `src/server.rs:7022-7036`, `src/server.rs:12500-12512`
-- **Problem:** The pane reader sends to a `sync_channel(64)` for the pipe and blocks when the helper stops reading; closing the pipe removes only the map entry, not the reader's sender or the helper. Proven: with `pipe-pane 'sleep 120'` on a looping pane, the pane stayed frozen, also after `pipe-pane` turned the pipe off; the stuck reader also skips `Pty::reap`.
-- **Recommendation:** Give the pipe an owner that closes the helper's stdin and kills it on removal, so the blocked writer fails and the reader continues; never block the reader on the pipe.
-- **Fix with:** lifecycle-concurrency
 - **Effort:** S
 
 ### TMUX-64 · P3 · Pane spawn allocates after fork and leaks on partial failure
 
 - **Area:** Concurrency
-- **Where:** `src/pty.rs:100-137`, `src/pty.rs:286-299`
-- **Problem:** The multithreaded daemon's child allocates `CString`s and calls `clearenv`/`setenv` after `fork`, which is not async-signal-safe (a musl deadlock is unproven). `chdir` and `exec` failures exit 127 silently. If `try_clone`, the writer thread or `set_cloexec` fails after `fork`, the child and both PTY fds leak, and a concurrent `Command::spawn` can inherit a pane master between `openpty` and `set_cloexec`.
-- **Recommendation:** Build the environment before `fork`, set CLOEXEC before any other spawn can run, report `chdir`/`exec` failures through a CLOEXEC pipe, and unwind partial setup with a guard.
+- **Where:** `src/pty.rs:73-175`, `src/pty.rs:323-394`
+- **Problem:** The multithreaded daemon's child still allocates (`CString::new` for `TERM`, and on macOS a `Vec` of environment names) and calls `clearenv`/`setenv` after `fork`, which is not async-signal-safe (a musl deadlock is unproven). `chdir` and `exec` failures exit 127 silently. If `try_clone` or the writer-thread spawn fails after `fork`, the child is not killed or reaped and its slave descriptor leaks, and a concurrent `Command::spawn` can still inherit a pane master between `openpty` and `set_cloexec`.
+- **Recommendation:** Build `TERM` and all environment strings before `fork`, remove allocations from `child_setup`, close the `openpty`/`set_cloexec` race, report `chdir`/`exec` failures through a CLOEXEC pipe, and unwind partial setup with a guard.
 - **Fix with:** lifecycle-concurrency
 - **Effort:** M
 
 ### TMUX-65 · P3 · Protocol requests admit combinations the commands forbid
 
 - **Area:** Types
-- **Where:** `src/protocol.rs:335-340`, `src/command.rs:1118-1124`, `src/protocol.rs:213-221`, `src/server.rs:8167`, `src/server.rs:8196`, `src/model.rs:9-26`
-- **Problem:** `OptionFlags` is four independent bools, so exclusive scopes combine and `table_for_name` picks one silently (whether tmux rejects the combinations is unproven). `ResizePane` carries seven optional strings that are parsed and rejected only during execution, after a partial resize, and zoom silently discards the other fields. `Size` admits zero, so every constructor must call `bounded()`.
-- **Recommendation:** Use an `OptionScope` enum plus a `global` flag, parse resize amounts in `src/command.rs` into an enum (`Zoom` or `Resize`), and make `Size` non-zero by construction (with TMUX-54's maximum).
+- **Where:** `src/protocol.rs:340-346`, `src/command.rs:1125-1132`, `src/protocol.rs:211-220`, `src/server.rs:8462-8531`, `src/server.rs:11253-11261`
+- **Problem:** `OptionFlags` is four independent bools, so exclusive scopes combine and `table_for_name` picks one silently (whether tmux rejects the combinations is unproven). `ResizePane` carries six optional strings that are parsed and rejected only during execution, so a later invalid value leaves an earlier resize applied, and zoom silently discards the other fields. `Size` is now bounded in private constructors, so the zero-size concern is resolved.
+- **Recommendation:** Use an `OptionScope` enum plus a `global` flag, and parse resize amounts in `src/command.rs` into an enum (`Zoom` or `Resize`).
 - **Fix with:** make-invalid-states-unrepresentable
 - **Effort:** M
 
 ### TMUX-66 · P3 · Builds do not pass --locked
 
 - **Area:** Build
-- **Where:** `Makefile:10`, `Dockerfile`, `.github/workflows/release.yml:88-109`
+- **Where:** `Makefile:10`, `Dockerfile:109-156`, `.github/workflows/release.yml:86-131`
 - **Problem:** No Makefile target, Dockerfile step or workflow uses `--locked` or `--frozen`, so a build can rewrite `Cargo.lock` silently, including through the crates.io source replacement in `.cargo/config.toml:6-10`.
 - **Recommendation:** Add `--locked` to the cargo macro in the Makefile.
 - **Fix with:** none
@@ -297,9 +288,9 @@ suites do not cover.
 ### TMUX-72 · P3 · Linux CI failure in commands_from_a_killed_pane_fall_back_like_the_reference is unexplained (was DSLP-7)
 
 - **Area:** Test reliability · Linux
-- **Where:** tests/tmux_core_compat.rs; .github/workflows/ci.yml (ubuntu-26.04-arm)
+- **Where:** tests/tmux_targeting.rs:142; .github/workflows/ci.yml (ubuntu-26.04-arm)
 - **Problem:** The base push CI run 43983198066 failed on Ubuntu in this test (tm's in-pane output did not finish within six seconds); macOS passed and the log does not give the cause. It did not reproduce on macOS arm64 at base 6cf0b94 during full test runs. No runtime defect is established.
-- **Recommendation:** On a Linux arm64 host, run cargo test --test tmux_core_compat commands_from_a_killed_pane_fall_back_like_the_reference 50 times, capture the pane and daemon log on failure, and decide between a fixture wait and a runtime defect. Accept: root cause named, and a test or fix lands.
+- **Recommendation:** On a Linux arm64 host, run cargo test --test tmux_targeting commands_from_a_killed_pane_fall_back_like_the_reference 50 times, capture the pane and daemon log on failure, and decide between a fixture wait and a runtime defect. Accept: root cause named, and a test or fix lands.
 - **Fix with:** root-cause
 - **Effort:** M
 
@@ -342,9 +333,9 @@ suites do not cover.
 ### TMUX-77 · P3 · Malformed protocol message rejection lacks direct coverage
 
 - **Area:** Protocol tests
-- **Where:** src/protocol.rs decoder and protocol tests
-- **Problem:** Client and server message decoders reject unknown tags, invalid booleans, invalid UTF-8 and truncated fields, but direct assertions for these malformed inputs were not found; existing round trips and goldens do not establish these rejection paths.
-- **Recommendation:** Add focused malformed-frame tests for client and server tags and representative invalid values and truncated fields; verify that each rejection is observable.
+- **Where:** `src/protocol.rs` decoder and protocol tests
+- **Problem:** Client and server message decoders reject unknown tags, invalid booleans, invalid UTF-8 and truncated fields. Direct assertions exist for trailing frame data (`protocol.rs:2467`), unknown request tags (`protocol.rs:2567`), frame-size limits (`protocol.rs:2451`) and observation malformed frames (`protocol/observation.rs:219`), but not for unknown client/server message tags, invalid booleans, invalid UTF-8 or truncated request/client/server fields.
+- **Recommendation:** Add focused malformed-frame tests for client and server tags, invalid booleans, invalid UTF-8 and representative truncated fields; verify that each rejection is observable.
 - **Fix with:** test-audit
 - **Effort:** M
 
@@ -401,7 +392,7 @@ write callback), `window.c` (destroy readiness and teardown), `server-fn.c`
 ### TMUX-14 · P4 · Last pane is a single slot, not tmux's history
 
 - **Area:** Panes
-- **Where:** `src/server.rs` `last_pane`
+- **Where:** `src/model.rs:939` (`Window.last_pane`), `src/server.rs` pane selection
 - **Problem:** After cross-window pane moves, tm keeps one previous pane per window; tmux 3.8 keeps a stack, so `select-pane -l` can pick a different pane after a moved or killed pane.
 - **Recommendation:** Replace the slot with a per-window recency list and add a differential history in H2.
 - **Fix with:** reference-parity
@@ -419,18 +410,18 @@ write callback), `window.c` (destroy readiness and teardown), `server-fn.c`
 ### TMUX-21 · P4 · Choose modes treat the filter result "false" as false
 
 - **Area:** Buffers
-- **Where:** `src/server.rs` `build_buffer_entries` and the two other filter checks
-- **Problem:** The choose-buffer, choose-tree, and choose-client filters treat an expanded filter of `false` as false; tmux 3.8 treats only an empty string and `0` as false. `list-buffers -f` now follows tmux.
-- **Recommendation:** Share one `format_true` helper between the filters and add a differential probe with a filter that expands to `false`.
+- **Where:** `src/server.rs` `build_buffer_entries` (`:5952`), `build_client_entries` (`:6023`), `tree_filter_matches` (`:6195`), `format_true` (`:13912`)
+- **Problem:** The choose-buffer, choose-tree, and choose-client filters treat an expanded filter of `false` as false; tmux 3.8 treats only an empty string and `0` as false. `format_true` now implements tmux's rule for list-windows, list-panes and kill-pane, and `list-buffers -f` now follows tmux, but the three choose filters still inline the old check.
+- **Recommendation:** Use `format_true` in the three choose filters and add a differential probe with a filter that expands to `false`.
 - **Fix with:** reference-parity
 - **Effort:** S
 
 ### TMUX-23 · P4 · The t/f/ time modifier differs from tmux
 
 - **Area:** Formats
-- **Where:** `src/server.rs` time modifier handling
-- **Problem:** With `@ts` set to `1000000000`, `display-message -p '#{t/f/%%Y:@ts}'` prints `2001` in tm and the current year in tmux 3.8, and `#{t/f/%%Y:#{@ts}}` prints `2001` in tm and `1000000000` in tmux. `tests/tmux_core_compat.rs` expected `2001` for the single-percent form, which tmux answers with the current year because `display-message` runs `strftime` over the whole message first; the case was never compared with the reference and now asserts the current year that tmux prints.
-- **Recommendation:** Port `format_modifiers` time handling after probing the forms above and restore an exact assertion.
+- **Where:** `src/server.rs` `format_time_modifier` (`:13490`)
+- **Problem:** With `@ts` set to `1000000000`, `display-message -p '#{t/f/%%Y:@ts}'` prints `2001` in tm and the current year in tmux 3.8, and `#{t/f/%%Y:#{@ts}}` prints `2001` in tm and `1000000000` in tmux. `tests/tmux_core_compat.rs` now asserts the current year for the single-percent `#{t/f/%Y:@ts}`, which matches tmux because `display-message` runs `strftime` over the whole message first; the two forms above still have no reference comparison.
+- **Recommendation:** Probe the forms above against pinned tmux 3.8 and port `format_modifiers` time handling; keep the exact assertion for the single-percent form.
 - **Fix with:** reference-parity
 - **Effort:** S
 
@@ -464,16 +455,16 @@ write callback), `window.c` (destroy readiness and teardown), `server-fn.c`
 ### TMUX-69 · P4 · NewSession.detached is unused by the server
 
 - **Area:** Dead code
-- **Where:** `src/server.rs:11747`, `src/command.rs:195`, `src/client.rs:35`, `src/protocol.rs:13`, `src/protocol.rs:403`, `src/command.rs:160`, `src/command.rs:176`, `src/server.rs:7253`, `src/terminal.rs:388`
-- **Problem:** The server ignores `NewSession.detached` (`detached: _`); the client already has the fact in `InvocationSpec.attach`. The 80x24 default size is written in four places.
-- **Recommendation:** Drop the field at the next protocol change and add one `Size::DEFAULT`.
+- **Where:** `src/server.rs:11440-11442`, `src/command.rs:160`, `src/command.rs:175-202`, `src/client.rs:33-39`, `src/protocol.rs:17-29`, `src/protocol.rs:396-409`, `src/protocol.rs:980-993`, `src/model.rs:16-20`
+- **Problem:** The server ignores `NewSession.detached` (`detached: _` at `server.rs:11442`); the client already has the fact in `InvocationSpec.attach` (and still matches the request field at `client.rs:33-39`). `Size::default()` now exists (`model.rs:16`), but the 80x24 default is still written literally in `command.rs:167`, `server.rs:7553` and `terminal.rs:584`.
+- **Recommendation:** Drop the field at the next protocol change and use `Size::default()` at the remaining literal 80x24 sites.
 - **Fix with:** delete
 - **Effort:** S
 
 ### TMUX-70 · P4 · Every build reports version 0.0.0
 
 - **Area:** Operability
-- **Where:** `Cargo.toml:3`, `src/lib.rs:45`, `.github/workflows/release.yml:131`, `Makefile:54-56`
+- **Where:** `Cargo.toml:3`, `src/help.rs:241-243`, `.github/workflows/release.yml:152`, `Makefile:56-60`
 - **Problem:** `tm -V` prints `tm 0.0.0` for every build; the only build identity is the `release-<sha>` tag, so an operator cannot tell which binary or protocol a daemon runs, and `make install` keeps no previous binary to roll back to.
 - **Recommendation:** Embed the git SHA and protocol version in `-V` output.
 - **Fix with:** none
