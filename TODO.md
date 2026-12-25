@@ -1,5 +1,5 @@
 Prefix: TMUX
-Next: 85
+Next: 86
 
 TMUX-1, TMUX-2, TMUX-3, TMUX-5, TMUX-6, TMUX-7, TMUX-8, TMUX-9, TMUX-10, TMUX-16, TMUX-29, TMUX-38, TMUX-39, TMUX-40, TMUX-50, TMUX-51, TMUX-52, TMUX-53, TMUX-54, TMUX-57, TMUX-55, TMUX-56, TMUX-58, and TMUX-59 are closed
 with tests and commits recorded in git history. TMUX-41, TMUX-42, and TMUX-43 are accepted as intentional differences
@@ -389,6 +389,16 @@ write callback), `window.c` (destroy readiness and teardown), `server-fn.c`
 - **Fix with:** reference-parity
 - **Effort:** S
 
+### TMUX-85 · P3 · Terminal version output omits the maintainer footer
+
+- **Area:** Owned-tool CLI
+- **Where:** `src/lib.rs`; `src/help.rs`; `tests/help.rs`; https://github.com/joshuarli/usr/blob/728d4a2b/dotfiles/base/.agents/standards/design-cli.md#owned-tools
+- **Problem:** `tm --version` prints its version without the maintainer footer that the owned-tool contract asks for on a terminal.
+- **Recommendation:** On a terminal, end the version output with the maintainer footer once. Keep the redirected output as it is, because scripts read it. Test both on a PTY and redirected.
+- **Acceptance:** A PTY test and a redirected test cover the version output, and the next release prints it.
+- **Fix with:** none
+- **Effort:** S
+
 ### TMUX-14 · P4 · Last pane is a single slot, not tmux's history
 
 - **Area:** Panes
@@ -487,3 +497,4 @@ write callback), `window.c` (destroy readiness and teardown), `server-fn.c`
 - **Recommendation:** Establish the reference behavior across supported hosts before normalizing unsupported directives. Keep valid platform-specific directives and their arguments intact.
 - **Fix with:** reference-parity
 - **Effort:** S
+
