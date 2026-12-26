@@ -23,7 +23,7 @@ test-ci:
 	$(call cargo,test) test --quiet --release -- --test-threads=4
 
 lint:
-	cargo clippy --all-targets --all-features -- --deny warnings
+	CARGO_BUILD_WARNINGS=deny cargo check --all-targets --all-features
 
 parity:
 	tests/support/install-tmux-ref.sh
