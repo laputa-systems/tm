@@ -340,7 +340,7 @@ fn connect_or_start(socket: &std::path::Path, start: bool) -> Result<UnixStream,
         value.push(".log");
         std::path::PathBuf::from(value)
     };
-    match crate::server::open_daemon_sidecar(&log_path, std::fs::OpenOptions::new().read(true)) {
+    match crate::server::open_daemon_sidecar(&log_path, rustix::fs::OFlags::RDONLY) {
         Ok(mut file) => {
             let mut log = String::new();
             if file.read_to_string(&mut log).is_ok() {

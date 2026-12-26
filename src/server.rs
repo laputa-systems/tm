@@ -5,7 +5,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use rustix::fs::{Mode, OFlags};
 use vt100::{Color, Parser};
 
 use crate::capture::{CaptureFormat, CaptureStyle, capture_row};
@@ -208,19 +209,21 @@ fn socket_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
-pub(crate) fn open_daemon_sidecar(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+pub(crate) fn open_daemon_sidecar(path: &Path, flags: OFlags) -> io::Result<fs::File> {
     // Do not truncate or chmod until the opened descriptor has been checked.
     // NOFOLLOW guards the final name; NONBLOCK avoids waiting on a FIFO
     // before its file type can be refused.
-    let file = options
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|error| io::Error::new(error.kind(), format!("couldn't open daemon sidecar {} ({error})", path.display())))?;
+    let fd = rustix::fs::open(
+        path,
+        (flags - OFlags::TRUNC) | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    ).map_err(|error| {
+        let error = io::Error::from(error);
+        io::Error::new(error.kind(), format!("couldn't open daemon sidecar {} ({error})", path.display()))
+    })?;
+    let file = fs::File::from(fd);
     let metadata = file.metadata()?;
-    // SAFETY: geteuid has no preconditions.
-    let euid = unsafe { libc::geteuid() };
+    let euid = rustix::process::geteuid().as_raw();
     if !metadata.is_file() || metadata.uid() != euid || metadata.nlink() != 1 {
         return Err(io::Error::other(format!("{} is not a private regular daemon sidecar", path.display())));
     }
@@ -228,7 +231,8 @@ pub(crate) fn open_daemon_sidecar(path: &Path, options: &mut fs::OpenOptions) ->
 }
 
 fn open_daemon_log(path: &Path, create: bool) -> io::Result<fs::File> {
-    let file = open_daemon_sidecar(path, fs::OpenOptions::new().create(create).write(true))?;
+    let flags = OFlags::WRONLY | if create { OFlags::CREATE } else { OFlags::empty() };
+    let file = open_daemon_sidecar(path, flags)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     file.set_len(0)?;
     Ok(file)
@@ -294,7 +298,7 @@ fn run_daemon_inner(path: &Path, log: &mut DaemonLog) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let lock_path = socket_sidecar_path(path, "lock");
-    let lock = open_daemon_sidecar(&lock_path, fs::OpenOptions::new().create(true).read(true).write(true))?;
+    let lock = open_daemon_sidecar(&lock_path, OFlags::CREATE | OFlags::RDWR)?;
     lock.set_permissions(fs::Permissions::from_mode(0o600))?;
     // SAFETY: the descriptor is owned by this process and valid for flock.
     if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) } == -1 {
@@ -330,7 +334,7 @@ fn run_daemon_inner(path: &Path, log: &mut DaemonLog) -> io::Result<()> {
             if unsafe { libc::sigwait(&signals, &mut signal) } != 0 {
                 continue;
             }
-            if let Ok(mut file) = open_daemon_sidecar(&signal_log, fs::OpenOptions::new().create(true).append(true))
+            if let Ok(mut file) = open_daemon_sidecar(&signal_log, OFlags::CREATE | OFlags::WRONLY | OFlags::APPEND)
                 && file.set_permissions(fs::Permissions::from_mode(0o600)).is_ok()
             {
                 let _ = writeln!(file, "signal {signal}");
@@ -15327,6 +15331,7 @@ mod tests {
         let output = base.join("received");
         let mut payload = b"\x1b[<".to_vec();
         payload.extend(std::iter::repeat_n(b'1', 1024 * 1024));
+        payload.extend_from_slice(b";12;3Mtail");
         let command = vec!["sh".to_owned(), "-c".to_owned(),
             "stty -echo raw && printf 'RAW_READY\\r\\n' && head -c \"$2\" > \"$1\" && printf 'RAW_DONE\\r\\n'; read line".to_owned(),
             "fixture".to_owned(), output.to_str().unwrap().to_owned(), payload.len().to_string()];
@@ -15381,6 +15386,22 @@ mod tests {
     }
 
     #[test]
+    fn overlong_sgr_report_with_late_terminator_preserves_bytes_at_every_split() {
+        let mut payload = b"\x1b[<".to_vec();
+        payload.extend(std::iter::repeat_n(b'1', 40));
+        payload.extend_from_slice(b";12;3Mtail");
+        for split in 2..payload.len() {
+            let (before, mut pending) = decode_client_input(&payload[..split], false);
+            assert!(pending.len() < MAX_SGR_MOUSE_BYTES);
+            pending.extend_from_slice(&payload[split..]);
+            let (after, rest) = decode_client_input(&pending, false);
+            assert!(rest.is_empty());
+            let received: Vec<_> = before.into_iter().chain(after).flat_map(|key| key.bytes).collect();
+            assert_eq!(received, payload, "split {split}");
+        }
+    }
+
+    #[test]
     fn daemon_log_rotates_regular_file_but_refuses_replaced_sidecar() {
         let base = std::env::temp_dir().join(format!("tm-log-{}-{}", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -15406,12 +15427,39 @@ mod tests {
         log.write("after replacement");
         assert_eq!(fs::read(&target).unwrap(), b"keep me");
         assert_eq!(fs::read(&old).unwrap(), b"rotated\nafter replacement\n");
-        assert!(open_daemon_sidecar(&path, fs::OpenOptions::new().create(true).append(true)).is_err());
-        assert!(open_daemon_sidecar(&path, fs::OpenOptions::new().read(true)).is_err());
+        assert!(open_daemon_sidecar(&path, OFlags::CREATE | OFlags::WRONLY | OFlags::APPEND).is_err());
+        assert!(open_daemon_sidecar(&path, OFlags::RDONLY).is_err());
         fs::remove_file(&path).unwrap();
         fs::hard_link(&target, &path).unwrap();
         assert!(open_daemon_log(&path, false).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"keep me");
+        drop(log);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn daemon_sidecar_refuses_fifo_without_waiting_and_leaves_parent_resolution_unchanged() {
+        let base = std::env::temp_dir().join(format!("tm-sidecar-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&base).unwrap();
+        let fifo = base.join("fifo");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let _ = send.send(open_daemon_sidecar(&fifo, OFlags::RDONLY).is_err());
+        });
+        assert!(recv.recv_timeout(Duration::from_secs(5)).expect("sidecar open waited for a FIFO writer"));
+        reader.join().unwrap();
+
+        // NOFOLLOW applies only to the final sidecar name. An explicitly
+        // chosen parent directory may still be a symlink, as before.
+        let real = base.join("real");
+        let alias = base.join("alias");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let mut log = open_daemon_log(&alias.join("daemon.log"), true).unwrap();
+        log.write_all(b"fixture").unwrap();
+        assert_eq!(fs::read(real.join("daemon.log")).unwrap(), b"fixture");
         drop(log);
         fs::remove_dir_all(&base).unwrap();
     }
