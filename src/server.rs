@@ -5,7 +5,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -63,6 +63,10 @@ type FormatLoopItem = (String, usize, usize, u64, Vec<(&'static str, String)>);
 static RENDER_WAKE: Condvar = Condvar::new();
 const REPEAT_TIME_MS: u64 = 500;
 const DISPLAY_TIME_MS: u64 = 750;
+// Three decimal u16 fields, two separators, the CSI prefix and terminator
+// fit in 21 bytes. Leave room for padded valid reports, but never retain an
+// unbounded malformed prefix in either the key decoder or mouse classifier.
+const MAX_SGR_MOUSE_BYTES: usize = 32;
 
 pub(crate) const SOCKET_ENV: &str = "TM_SOCKET";
 pub(crate) const PANE_ENV: &str = "TM_PANE";
@@ -204,6 +208,32 @@ fn socket_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
+pub(crate) fn open_daemon_sidecar(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+    // Do not truncate or chmod until the opened descriptor has been checked.
+    // NOFOLLOW guards the final name; NONBLOCK avoids waiting on a FIFO
+    // before its file type can be refused.
+    let file = options
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| io::Error::new(error.kind(), format!("couldn't open daemon sidecar {} ({error})", path.display())))?;
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.uid() != euid || metadata.nlink() != 1 {
+        return Err(io::Error::other(format!("{} is not a private regular daemon sidecar", path.display())));
+    }
+    Ok(file)
+}
+
+fn open_daemon_log(path: &Path, create: bool) -> io::Result<fs::File> {
+    let file = open_daemon_sidecar(path, fs::OpenOptions::new().create(create).write(true))?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.set_len(0)?;
+    Ok(file)
+}
+
 struct DaemonLog {
     path: PathBuf,
     file: fs::File,
@@ -212,12 +242,7 @@ struct DaemonLog {
 
 impl DaemonLog {
     fn create(path: &Path) -> io::Result<Self> {
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        let file = open_daemon_log(path, true)?;
         Ok(Self {
             path: path.to_owned(),
             file,
@@ -229,10 +254,7 @@ impl DaemonLog {
         const LIMIT: u64 = 1024 * 1024;
         let line = format!("{message}\n");
         if self.size + line.len() as u64 > LIMIT
-            && let Ok(file) = fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&self.path)
+            && let Ok(file) = open_daemon_log(&self.path, false)
         {
             self.file = file;
             self.size = 0;
@@ -272,13 +294,8 @@ fn run_daemon_inner(path: &Path, log: &mut DaemonLog) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let lock_path = socket_sidecar_path(path, "lock");
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))?;
+    let lock = open_daemon_sidecar(&lock_path, fs::OpenOptions::new().create(true).read(true).write(true))?;
+    lock.set_permissions(fs::Permissions::from_mode(0o600))?;
     // SAFETY: the descriptor is owned by this process and valid for flock.
     if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) } == -1 {
         return Err(io::Error::last_os_error());
@@ -313,10 +330,8 @@ fn run_daemon_inner(path: &Path, log: &mut DaemonLog) -> io::Result<()> {
             if unsafe { libc::sigwait(&signals, &mut signal) } != 0 {
                 continue;
             }
-            if let Ok(mut file) = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&signal_log)
+            if let Ok(mut file) = open_daemon_sidecar(&signal_log, fs::OpenOptions::new().create(true).append(true))
+                && file.set_permissions(fs::Permissions::from_mode(0o600)).is_ok()
             {
                 let _ = writeln!(file, "signal {signal}");
             }
@@ -3564,6 +3579,10 @@ impl ServerState {
                     if complete.is_none() {
                         invalid = Some(event);
                     }
+                    break;
+                }
+                if buffer.len() >= MAX_SGR_MOUSE_BYTES {
+                    invalid = Some(std::mem::take(&mut client.mouse_buffer));
                     break;
                 }
             }
@@ -10078,11 +10097,24 @@ fn decode_client_input(input: &[u8], extended_keys: bool) -> (Vec<DecodedKey>, V
             continue;
         };
         if kind == b'[' {
-            let Some(final_offset) = input[index + 2..]
+            let final_offset = input[index + 2..]
                 .iter()
                 .position(|byte| (0x40..=0x7e).contains(byte))
-                .map(|offset| index + 2 + offset)
-            else {
+                .map(|offset| index + 2 + offset);
+            // Only SGR mouse input has the fixed report-length contract. If
+            // an unterminated report reaches the bound, let the mouse path
+            // forward its malformed prefix and process subsequent bytes as
+            // ordinary input rather than extending the pending CSI forever.
+            if input[index..].starts_with(b"\x1b[<")
+                && input.len() - index >= MAX_SGR_MOUSE_BYTES
+                && final_offset.is_none_or(|end| end - index >= MAX_SGR_MOUSE_BYTES)
+            {
+                let end = index + MAX_SGR_MOUSE_BYTES;
+                output.push(DecodedKey::plain(input[index..end].to_vec(), None));
+                index = end;
+                continue;
+            }
+            let Some(final_offset) = final_offset else {
                 return (output, input[index..].to_vec());
             };
             let end = final_offset + 1;
@@ -15247,6 +15279,142 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn malformed_sgr_input_never_retains_more_than_32_bytes() {
+        let mut fixture = RenderBenchmark::new(40, 8, 1);
+        let state = &mut fixture.state;
+        let client = fixture.client_id;
+        state.set_global_option("mouse", "on").unwrap();
+        let shared = Arc::new(Mutex::new(ServerState::new()));
+        let mut payload = b"\x1b[<".to_vec();
+        payload.extend(std::iter::repeat_n(b'1', 1024 * 1024));
+        // Feed the classifier directly as well as the ordinary decoder, which
+        // can retain a partial CSI before the mouse classifier ever sees it.
+        assert_eq!(state.feed_client_mouse(client, &payload, &shared), Some(32));
+        assert!(state.clients[&client].mouse_buffer.is_empty());
+
+        let mut pending = Vec::new();
+        let mut received = Vec::new();
+        for chunk in payload.chunks(256) {
+            pending.extend_from_slice(chunk);
+            let (decoded, rest) = decode_client_input(&pending, false);
+            assert!(rest.len() < 32, "pending CSI was {} bytes", rest.len());
+            for key in decoded {
+                received.extend(key.bytes);
+            }
+            pending = rest;
+        }
+        assert!(pending.is_empty());
+        assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn malformed_sgr_megabyte_reaches_an_owned_pty_without_retained_input() {
+        let shared = Arc::new(Mutex::new(ServerState::new()));
+        let base = std::env::temp_dir().join(format!("tm-mouse-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&base).unwrap();
+        struct Cleanup(SharedState, PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+                let _ = state.kill_session(Some("mouse-bound"), false);
+                let _ = fs::remove_dir_all(&self.1);
+            }
+        }
+        let _cleanup = Cleanup(Arc::clone(&shared), base.clone());
+        let output = base.join("received");
+        let mut payload = b"\x1b[<".to_vec();
+        payload.extend(std::iter::repeat_n(b'1', 1024 * 1024));
+        let command = vec!["sh".to_owned(), "-c".to_owned(),
+            "stty -echo raw && printf 'RAW_READY\\r\\n' && head -c \"$2\" > \"$1\" && printf 'RAW_DONE\\r\\n'; read line".to_owned(),
+            "fixture".to_owned(), output.to_str().unwrap().to_owned(), payload.len().to_string()];
+        let client = {
+            let mut state = shared.lock().unwrap();
+            state.create_session(&shared, CreateSessionOptions {
+                name: Some("mouse-bound"), attach_existing: false, group_target: None,
+                format: None, window_name: None, empty: false, command: &command,
+                cwd: None, size: Size::new(40, 8),
+            }).unwrap();
+            state.set_global_option("mouse", "on").unwrap();
+            state.register_client(Some("mouse-bound"), Size::new(40, 8)).unwrap().1
+        };
+        let ready = Instant::now() + Duration::from_secs(10);
+        loop {
+            let captured = shared.lock().unwrap().capture_pane(Some("mouse-bound"), None, None, false, false, false).unwrap();
+            if captured.contains("RAW_READY") { break; }
+            assert!(Instant::now() < ready, "fixture never entered raw mode: {captured:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+        for chunk in payload.chunks(256) {
+            let mut state = shared.lock().unwrap();
+            state.handle_client_input(client, chunk, &shared);
+            assert!(state.clients[&client].mouse_buffer.len() < 32);
+            assert!(state.clients[&client].input_buffer.len() < 32);
+        }
+        let done = Instant::now() + Duration::from_secs(10);
+        loop {
+            let captured = shared.lock().unwrap().capture_pane(Some("mouse-bound"), None, None, false, false, false).unwrap();
+            if captured.contains("RAW_DONE") { break; }
+            assert!(Instant::now() < done, "fixture did not receive the complete payload: {captured:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::read(output).unwrap(), payload);
+    }
+
+    #[test]
+    fn complete_sgr_mouse_reports_and_following_input_keep_their_boundaries() {
+        let report = b"\x1b[<65535;65535;65535m";
+        assert_eq!(parse_sgr_mouse(report), Some((65535, 65535, 65535, true)));
+        for split in 2..report.len() {
+            let (before, mut pending) = decode_client_input(&report[..split], false);
+            assert!(before.is_empty());
+            pending.extend_from_slice(&report[split..]);
+            pending.push(b'x');
+            let (after, rest) = decode_client_input(&pending, false);
+            assert!(rest.is_empty());
+            assert_eq!(after.len(), 2);
+            assert_eq!(after[0].bytes, report);
+            assert_eq!(after[1].bytes, b"x");
+        }
+    }
+
+    #[test]
+    fn daemon_log_rotates_regular_file_but_refuses_replaced_sidecar() {
+        let base = std::env::temp_dir().join(format!("tm-log-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&base).unwrap();
+        let path = base.join("daemon.log");
+        let target = base.join("untouched");
+        let old = base.join("old.log");
+        fs::write(&path, "previous").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut log = DaemonLog::create(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        log.write("first");
+        log.size = 1024 * 1024;
+        log.write("rotated");
+        assert_eq!(fs::read(&path).unwrap(), b"rotated\n");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        fs::rename(&path, &old).unwrap();
+        fs::write(&target, "keep me").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        log.size = 1024 * 1024;
+        log.write("after replacement");
+        assert_eq!(fs::read(&target).unwrap(), b"keep me");
+        assert_eq!(fs::read(&old).unwrap(), b"rotated\nafter replacement\n");
+        assert!(open_daemon_sidecar(&path, fs::OpenOptions::new().create(true).append(true)).is_err());
+        assert!(open_daemon_sidecar(&path, fs::OpenOptions::new().read(true)).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&target, &path).unwrap();
+        assert!(open_daemon_log(&path, false).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep me");
+        drop(log);
+        fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn observation_follows_layout_and_history_policy_without_copy_view_mutations() {

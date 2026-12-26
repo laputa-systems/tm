@@ -340,12 +340,21 @@ fn connect_or_start(socket: &std::path::Path, start: bool) -> Result<UnixStream,
         value.push(".log");
         std::path::PathBuf::from(value)
     };
-    if let Ok(log) = std::fs::read_to_string(&log_path) {
-        let tail = log.lines().rev().take(8).collect::<Vec<_>>();
-        if !tail.is_empty() {
-            message.push('\n');
-            message.push_str(&tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+    match crate::server::open_daemon_sidecar(&log_path, std::fs::OpenOptions::new().read(true)) {
+        Ok(mut file) => {
+            let mut log = String::new();
+            if file.read_to_string(&mut log).is_ok() {
+                let tail = log.lines().rev().take(8).collect::<Vec<_>>();
+                if !tail.is_empty() {
+                    message.push('\n');
+                    message.push_str(&tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+                }
+            }
         }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            message.push_str(&format!("\n{error}"));
+        }
+        Err(_) => {}
     }
     Err(message)
 }
