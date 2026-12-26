@@ -168,3 +168,32 @@ fn explicit_socket_naming_a_regular_file_leaves_the_file_intact() {
     assert_eq!(std::fs::read_to_string(&precious).unwrap(), "keep me");
     let _ = std::fs::remove_dir_all(&tmpdir);
 }
+
+#[test]
+fn daemon_sidecar_symlinks_are_refused_without_touching_targets() {
+    for suffix in ["log", "lock"] {
+        let tmpdir = default_socket_scratch(suffix);
+        let socket = tmpdir.join("tm.sock");
+        let target = tmpdir.join("precious.txt");
+        let link = tmpdir.join(format!("tm.sock.{suffix}"));
+        std::fs::write(&target, "keep this private marker").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let created = run(socket.to_str().unwrap(), &["new-session", "-d", "-s", "private", "--", "sh", "-c", "sleep 30"]);
+        // Clean up the failing-before daemon on this private socket before any assertions.
+        if created.status.success() {
+            let _ = run(socket.to_str().unwrap(), &["kill-server"]);
+        }
+        let bytes = std::fs::read(&target).unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        let still_link = std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink();
+        let stderr = String::from_utf8_lossy(&created.stderr);
+        let _ = std::fs::remove_dir_all(&tmpdir);
+        assert_eq!(bytes, b"keep this private marker", "{suffix} target contents changed");
+        assert_eq!(mode, 0o644, "{suffix} target mode changed");
+        assert!(still_link);
+        assert!(!created.status.success(), "{suffix} symlink was accepted");
+        assert!(stderr.contains(&format!("tm.sock.{suffix}")), "{stderr}");
+        assert!(!stderr.contains("keep this private marker"), "{suffix} leaked target contents");
+    }
+}

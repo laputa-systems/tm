@@ -123,6 +123,34 @@ fn prefix_bytes_reach_the_pane(mux: &Mux, label: &str, keys: &[u8], count: usize
 }
 
 #[test]
+fn malformed_sgr_prefix_is_forwarded_to_the_pane_without_loss() {
+    let scratch = Scratch::new("mouse-bound");
+    let mux = Mux::tm(&scratch, "tm");
+    let observed = mux.root().join("received");
+    mux.ok(&["new-session", "-d", "-s", "S", "--", "sh", "-c",
+        "stty -echo raw; printf 'RAW_READY\\r\\n'; cat > \"$1\"", "fixture", observed.to_str().unwrap()]);
+    mux.ok(&["set-option", "-g", "mouse", "on"]);
+    let mut client = RawClient::spawn(&mux, "mouse-bound", &["attach-session", "-t", "S"], 24, 80);
+    client.wait_for_text("RAW_READY", Duration::from_secs(3));
+    let mut payload = b"\x1b[<".to_vec();
+    payload.extend(std::iter::repeat_n(b'1', 4096));
+    payload.extend_from_slice(b"tail");
+    for chunk in payload.chunks(256) {
+        client.write(chunk);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let bytes = std::fs::read(&observed).unwrap_or_default();
+        if bytes.len() >= payload.len() || Instant::now() >= deadline {
+            assert_eq!(bytes, payload, "malformed report must arrive as ordinary bytes");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(client.detach(), Some(0));
+}
+
+#[test]
 fn literal_prefix_bindings_match_reference_bytes() {
     let scratch = Scratch::new("in-pfx");
     let tm = Mux::tm(&scratch, "tm");

@@ -21,7 +21,7 @@ Build and release targets are in [release](docs/release.md).
 - Test paths must stay short: a socket path is limited to about 103 bytes, and `.work/wt/<name>/.work/tmp` already uses 67.
 - CLI flags, commands and exit codes: `tests/tmux_cli_flags.rs` (every `## CLI flags` row), `tests/tmux_core_compat.rs`; the parity matrix records exercised coverage.
 - Wire protocol and version preamble: `tests/protocol_version.rs` and the golden and round-trip tests in `src/protocol.rs`.
-- Daemon socket, private directory, mode and refusal of foreign files: `tests/socket_permissions.rs`. Sidecar `.lock` and `.log` symlink handling and descriptor exhaustion: none (filed in the backlog).
+- Daemon socket, private directory, mode, refusal of foreign files, and `.lock`/`.log` symlink handling: `tests/socket_permissions.rs`; rotation and descriptor-bound sidecar checks: `src/server.rs` tests. Descriptor-exhaustion coverage remains tracked in the backlog.
 - Terminal bytes, attached client and PTY lifecycle: `tests/attached_client_pty.rs`, `tests/terminal_corpus.rs`, `tests/terminal_bounds.rs`, `tests/tmux_liveness.rs`, `tests/tmux_input.rs`.
 - Compiled settings and bindings: `tests/tmux_config_compat.rs`, `tests/tmux_bindings.rs`. There is no public library API or persistent configuration file; the daemon log and socket are local runtime artifacts.
 - Performance workload: `make perf` (`benches/tm_performance.rs`): full and incremental attach rendering, 16 ms and 32 KiB budgets in [performance](docs/performance.md). CI does not run it; run it for changes to rendering or the attach path.
