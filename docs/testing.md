@@ -44,10 +44,8 @@ exercise shell editing, the editor and coding-agent TUIs, paste, copy, resize,
 detach and reattach, and suspend and resume in Ghostty using a private socket
 outside the owner's tmux.
 
-Linux PTY coverage runs in the release container with the platform and Rust
-target that match the host CPU. On an arm64 Mac use `--platform linux/arm64`
-and `aarch64-unknown-linux-musl`; the amd64 image is emulated and much slower.
-See [release](release.md) for the commands.
+Linux PTY coverage needs a Linux host. `make qualify` there runs it against
+the release binary for the host's own architecture.
 
 Integration tests use private `TM_SOCKET` or `-S` paths and never connect to
 an existing server; only the differential suites start the reference tmux. [`tests/tmux_core_compat.rs`](../tests/tmux_core_compat.rs)

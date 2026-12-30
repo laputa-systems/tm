@@ -1,7 +1,7 @@
 ##! Build one tm release target, and with --test run the full suite and the parity suites against it. Run it with bootstrap/buildlib-tasks.
 const RELEASE = ["build", "--locked", "--profile", "dist", "--bin", "tm", "-Z", "build-std=std", "-Z", "build-std-features="]
 const RELEASE_FLAGS = "-Zlocation-detail=none -Zunstable-options -Cpanic=immediate-abort"
-const TEST = ["--locked", "--quiet", "--", "--test-threads=4"]
+const TEST = ["--locked", "--quiet", "--no-fail-fast", "--", "--test-threads=4"]
 
 proc run_program(program: Str, arguments: List[Str]) -> Result[Unit, Error] {
   let status = process.run(process.command_argv(program, arguments))?
