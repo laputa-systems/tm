@@ -1,7 +1,7 @@
 # Testing
 
-Run the host test suite with `make test`. `make test-ci` runs it in the release
-profile. `make parity` installs the pinned tmux 3.8 reference when needed and
+Run the host test suite with `make test`. `make qualify` runs it
+against the release binary. `make parity` installs the pinned tmux 3.8 reference when needed and
 runs the differential suites listed in the `parity` target of the
 [`Makefile`](../Makefile) with `--features parity`.
 
@@ -44,10 +44,8 @@ exercise shell editing, the editor and coding-agent TUIs, paste, copy, resize,
 detach and reattach, and suspend and resume in Ghostty using a private socket
 outside the owner's tmux.
 
-Linux PTY coverage runs in the release container with the platform and Rust
-target that match the host CPU. On an arm64 Mac use `--platform linux/arm64`
-and `aarch64-unknown-linux-musl`; the amd64 image is emulated and much slower.
-See [release](release.md) for the commands.
+Linux PTY coverage needs a Linux host. `make qualify` there runs it against
+the release binary for the host's own architecture.
 
 Integration tests use private `TM_SOCKET` or `-S` paths and never connect to
 an existing server; only the differential suites start the reference tmux. [`tests/tmux_core_compat.rs`](../tests/tmux_core_compat.rs)
@@ -177,9 +175,11 @@ whose reason names its `work/tickets/` id.
 `TM_BIN=<absolute path>` makes every harness run that executable instead of
 the cargo-built `tm`. [`tests/support/tm_bin.rs`](../tests/support/tm_bin.rs)
 is the only place that resolves it, and `tests/parity_contract.rs` fails when a
-test uses `CARGO_BIN_EXE_tm` directly. `make qualify` runs `make release` and
-`make verify-release`, then the full suite and `make parity` against
-`target/$(TARGET)/dist/tm`. The release workflow does not run it, so run it by hand before a release.
+test uses `CARGO_BIN_EXE_tm` directly. `make qualify` builds the
+release, then runs the full suite and `make parity` against
+`target/$(TARGET)/dist/tm`. On Linux the suite is linked against the same Crabc
+libc. Pull requests run it on Linux, and the release workflow runs it for every
+target.
 It takes about 90 seconds on x86_64 Linux.
 
 Input timing follows the compiled profile. With `escape-time=0`, a partial
