@@ -32,8 +32,12 @@ jobs:
           persist-credentials: false
       - uses: laputa-systems/buildlib/setup@v0.17.0
         with:
-          tools: forge
+          tools: kache
           lock: .github/tools.lock.json
+      - id: kache
+        uses: laputa-systems/buildlib/kache-restore@v0.17.0
+        with:
+          target: native
       - name: Install Linux reference dependencies
         if: runner.os == 'Linux'
         run: |
@@ -54,6 +58,10 @@ jobs:
         run: make test
       - name: Parity
         run: make parity
+      - uses: laputa-systems/buildlib/kache-save@v0.17.0
+        with:
+          key: ${{ steps.kache.outputs.key }}
+          cache-hit: ${{ steps.kache.outputs.cache-hit }}
       - name: Upload failure artifacts
         if: failure()
         uses: actions/upload-artifact@v7.0.2
@@ -63,3 +71,38 @@ jobs:
             target/ptytest-failures
             .work/tmp/*.log
           if-no-files-found: ignore
+
+  linux-release:
+    name: linux release (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: laputa-systems/buildlib/setup@v0.17.0
+        with:
+          tools: mold
+          lock: .github/tools.lock.json
+      - name: Update the package index
+        run: sudo apt-get update
+      - name: Install Linux reference dependencies
+        run: sudo apt-get install -y --no-install-recommends libc6-dev make libevent-dev libncurses-dev libutf8proc-dev pkg-config vim less
+      - uses: actions/cache@v6.1.0
+        with:
+          path: .work/ref
+          key: tmux-ref-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/support/install-tmux-ref.sh') }}
+      - name: Build and qualify the Linux release
+        env:
+          TARGET: ${{ matrix.target }}
+        run: make qualify TARGET="$TARGET"

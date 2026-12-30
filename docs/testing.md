@@ -1,7 +1,7 @@
 # Testing
 
-Run the host test suite with `make test`. `make test-ci` runs it in the release
-profile. `make parity` installs the pinned tmux 3.8 reference when needed and
+Run the host test suite with `make test`. `make qualify` runs it
+against the release binary. `make parity` installs the pinned tmux 3.8 reference when needed and
 runs the differential suites listed in the `parity` target of the
 [`Makefile`](../Makefile) with `--features parity`.
 
@@ -177,9 +177,11 @@ whose reason names its `work/tickets/` id.
 `TM_BIN=<absolute path>` makes every harness run that executable instead of
 the cargo-built `tm`. [`tests/support/tm_bin.rs`](../tests/support/tm_bin.rs)
 is the only place that resolves it, and `tests/parity_contract.rs` fails when a
-test uses `CARGO_BIN_EXE_tm` directly. `make qualify` runs `make release` and
-`make verify-release`, then the full suite and `make parity` against
-`target/$(TARGET)/dist/tm`. The release workflow does not run it, so run it by hand before a release.
+test uses `CARGO_BIN_EXE_tm` directly. `make qualify` builds the
+release, then runs the full suite and `make parity` against
+`target/$(TARGET)/dist/tm`. On Linux the suite is linked against the same Crabc
+libc. Pull requests run it on Linux, and the release workflow runs it for every
+target.
 It takes about 90 seconds on x86_64 Linux.
 
 Input timing follows the compiled profile. With `escape-time=0`, a partial
