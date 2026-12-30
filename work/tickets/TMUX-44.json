@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-44"
+  },
+  "title": "resize-window is not implemented",
+  "priority": "P3",
+  "state": "open",
+  "problem": "tmux 3.8 has `resize-window` (`-x`, `-y`, `-A`, `-D`, `-U`, `-L`, `-R`); tm has no such command, so a detached session cannot be resized without an attached client. `tests/tmux_unicode_history.rs` resizes through attached raw-PTY clients instead.",
+  "recommendation": "Add the command with the `window-size` option semantics and a differential test of each flag.",
+  "scope": [
+    "src/command.rs"
+  ]
+}

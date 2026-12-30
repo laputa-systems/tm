@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-21"
+  },
+  "title": "Choose modes treat the filter result \"false\" as false",
+  "priority": "P4",
+  "state": "open",
+  "problem": "The choose-buffer, choose-tree, and choose-client filters treat an expanded filter of `false` as false; tmux 3.8 treats only an empty string and `0` as false. `format_true` now implements tmux's rule for list-windows, list-panes and kill-pane, and `list-buffers -f` now follows tmux, but the three choose filters still inline the old check. Where: `src/server.rs` `build_buffer_entries` (`:5952`), `build_client_entries` (`:6023`), `tree_filter_matches` (`:6195`), `format_true` (`:13912`).",
+  "recommendation": "Use `format_true` in the three choose filters and add a differential probe with a filter that expands to `false`.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

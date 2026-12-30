@@ -1,0 +1,18 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-80"
+  },
+  "title": "Full verification costs and Linux fixture fixes need qualification",
+  "priority": "P3",
+  "state": "open",
+  "problem": "Quiet-host cold and warm test and lint costs remain unqualified; the pane fixture fixes were verified on macOS but not rerun on Linux ARM. The current integration branch full gate is not established.",
+  "recommendation": "On suitable quiet hosts measure the test and lint costs, run the affected pane fixtures on Linux ARM, and establish the full integration gate.",
+  "scope": [
+    "Makefile",
+    "tests/tmux_cli_flags.rs",
+    "docs/testing.md"
+  ]
+}

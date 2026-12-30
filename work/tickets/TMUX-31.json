@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-31"
+  },
+  "title": "Malformed targets are parsed differently from tmux",
+  "priority": "P3",
+  "state": "open",
+  "problem": "tm splits `a.b.c` at the last dot where tmux splits at the first, strips a leading `=` from error text, accepts `::` as a session, reads `a:b:c` and `zz:zz.zz` as a session named `a:b:c` or `zz:zz.zz`, resolves a bare `-` or `+` to a different window than tmux, and words `@`, `@x`, and `..` errors for a different object (`can't find pane: @x` against tmux's `can't find window: @x`). Where: `src/server.rs` `resolve_session_index`, `resolve_window_target`, `resolve_pane_target`.",
+  "recommendation": "Replace the three resolvers with one parser that follows tmux's `cmd_find_target` grammar, with a differential probe per malformed shape. `tests/tmux_histories.rs` `Exclusion::MalformedTargetGrammar` lists the shapes it stops generating.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

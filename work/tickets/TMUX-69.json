@@ -1,0 +1,20 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-69"
+  },
+  "title": "NewSession.detached is unused by the server",
+  "priority": "P4",
+  "state": "open",
+  "problem": "The server ignores `NewSession.detached` (`detached: _` at `server.rs:11442`); the client already has the fact in `InvocationSpec.attach` (and still matches the request field at `client.rs:33-39`). `Size::default()` now exists (`model.rs:16`), but the 80x24 default is still written literally in `command.rs:167`, `server.rs:7553` and `terminal.rs:584`. Where: `src/server.rs:11440-11442`, `src/command.rs:160`, `src/command.rs:175-202`, `src/client.rs:33-39`, `src/protocol.rs:17-29`, `src/protocol.rs:396-409`, `src/protocol.rs:980-993`, `src/model.rs:16-20`.",
+  "recommendation": "Drop the field at the next protocol change and use `Size::default()` at the remaining literal 80x24 sites.",
+  "scope": [
+    "src/server.rs",
+    "src/command.rs",
+    "src/client.rs",
+    "src/protocol.rs",
+    "src/model.rs"
+  ]
+}

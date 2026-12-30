@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-83"
+  },
+  "title": "Match unsupported time directives across libc implementations",
+  "priority": "P4",
+  "state": "open",
+  "problem": "Unsupported conversions such as `%Q` produce empty output with musl and are preserved literally by pinned tmux 3.8 on glibc. TMUX-82 retries rejected unterminated directives, not unknown conversion specifiers. Where: `src/server.rs` `format_strftime`.",
+  "recommendation": "Establish the reference behavior across supported hosts before normalizing unsupported directives. Keep valid platform-specific directives and their arguments intact.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

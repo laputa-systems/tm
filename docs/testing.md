@@ -170,7 +170,7 @@ TM_HISTORY_SEED=<n> cargo test --features parity --test tmux_histories topology
 Use `attached` instead of `topology` for the attached corpus. Turn each
 reduced failure into a named `regression_*` test in the same file. An
 operation that exposes a known difference is excluded by a typed `Exclusion`
-whose reason names its `TODO.md` id.
+whose reason names its `work/tickets/` id.
 
 ## Qualifying the release binary
 

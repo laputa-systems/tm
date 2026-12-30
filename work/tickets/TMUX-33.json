@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-33"
+  },
+  "title": "A SIGKILLed client leaves its terminal in raw mode and the alternate screen",
+  "priority": "P3",
+  "state": "open",
+  "problem": "tmux's server owns the client's tty, so after `kill -9` of an attached client the server resets the alternate screen, bracketed paste, mouse modes and termios. tm's client restores its own terminal and cannot when killed. Where: `src/client.rs` terminal setup and restore.",
+  "recommendation": "Pass the tty descriptor to the server, or have the server write the restore sequence and termios to the client's tty on connection loss; cover it with the raw-PTY `KillClientRendering` history.",
+  "scope": [
+    "src/client.rs"
+  ]
+}

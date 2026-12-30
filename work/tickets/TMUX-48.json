@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-48"
+  },
+  "title": "Ctrl+Shift+letter in a legacy pane reaches it as a control character",
+  "priority": "P4",
+  "state": "open",
+  "problem": "With the pane not requesting extended keys, the client bytes `ESC [ 105 ; 6 u` (Ctrl+Shift+i) reach the pane as `0x09` in tm and as `I` in tmux 3.8. Where: `src/server.rs` pane key encoder.",
+  "recommendation": "Follow `input_key_vt10x` and tmux's key parsing for Ctrl+Shift letters, with a differential probe over the whole letter range.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

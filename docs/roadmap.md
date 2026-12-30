@@ -278,7 +278,7 @@ network transport are explicitly not prerequisites for completion.
 
 ## Later
 
-Details and priorities are in [TODO](../TODO.md).
+Details and priorities are in [work/tickets](../work/tickets).
 
 - Match session and pane format values: TMUX-11, TMUX-12, TMUX-13, TMUX-17.
 - Match layout, placement and resize behavior: TMUX-15, TMUX-24, TMUX-27, TMUX-30, TMUX-32, TMUX-34, TMUX-35, TMUX-37, TMUX-44.

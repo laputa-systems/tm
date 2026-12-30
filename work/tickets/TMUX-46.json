@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-46"
+  },
+  "title": "The status window list omits a window that overflows the line",
+  "priority": "P3",
+  "state": "open",
+  "problem": "On a 30-column client in a session with four windows, tmux 3.8 draws `(b) 1:sh 2:inpane 3:sleep 4:i>`, truncating the last window with `>`; tm draws `(b) 1:sh 2:inpane 3:sleep` and drops the fourth window. Seen as a screen difference in attached history seed 33 before the in-pane shell window was shortened. Where: `src/server.rs` status rendering.",
+  "recommendation": "Reproduce on the raw-PTY runner with a differential screen test, then truncate the overflowing window entry as tmux does.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

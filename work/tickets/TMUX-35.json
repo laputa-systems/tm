@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-35"
+  },
+  "title": "Two clients of different sizes on one session are drawn differently",
+  "priority": "P3",
+  "state": "open",
+  "problem": "With `window-size latest`, tmux draws a client larger than the window with a filler area and a client smaller than the window cropped; tm draws neither. Where: `src/server.rs` attach sizing, `src/server/render.rs` attach drawing.",
+  "recommendation": "Render the window at its size inside the client, with tmux's filler and crop rules, and drop the `SharedSessionClientSizes` exclusion.",
+  "scope": [
+    "src/server.rs",
+    "src/server/render.rs"
+  ]
+}

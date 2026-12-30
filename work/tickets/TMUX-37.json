@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-37"
+  },
+  "title": "Resizing a window with several panes divides the space differently",
+  "priority": "P3",
+  "state": "open",
+  "problem": "When a client attach or resize changes the size of a window with two or more panes, tm and tmux round the pane rows or columns differently (a 3-pane column at 9 rows is 2/1/4 in tm and 2/2/3 in tmux). Where: `src/model.rs` layout resize.",
+  "recommendation": "Redistribute the change over siblings as tmux's `layout_resize` does (see TMUX-15), and drop the `ResizeOfSplitWindow` exclusion.",
+  "scope": [
+    "src/model.rs"
+  ]
+}

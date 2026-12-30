@@ -1,0 +1,18 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-78"
+  },
+  "title": "Test coverage and mutation gaps remain unmeasured",
+  "priority": "P3",
+  "state": "open",
+  "problem": "Systematic coverage and mutation analysis of protocol, server, terminal, input and parity tests was not performed because the relevant tools were unavailable; ambiguous targeting and request dispatch coverage remains unmeasured. Where: src/protocol.rs, src/server.rs, tests/support and integration suites.",
+  "recommendation": "On a suitable host, inspect coverage and run bounded mutation checks across these contracts, then address meaningful surviving gaps.",
+  "scope": [
+    "src/protocol.rs",
+    "src/server.rs",
+    "tests/support"
+  ]
+}

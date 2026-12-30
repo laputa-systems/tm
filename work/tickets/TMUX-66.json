@@ -1,0 +1,18 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-66"
+  },
+  "title": "Builds do not pass --locked",
+  "priority": "P3",
+  "state": "open",
+  "problem": "No Makefile target, Dockerfile step or workflow uses `--locked` or `--frozen`, so a build can rewrite `Cargo.lock` silently, including through the crates.io source replacement in `.cargo/config.toml:6-10`. Where: `Makefile:10`, `Dockerfile:109-156`, `.github/workflows/release.yml:86-131`.",
+  "recommendation": "Add `--locked` to the cargo macro in the Makefile.",
+  "scope": [
+    "Makefile",
+    "Dockerfile",
+    ".github/workflows/release.yml"
+  ]
+}

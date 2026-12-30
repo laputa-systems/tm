@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-45"
+  },
+  "title": "A window target given as a pane id is rejected",
+  "priority": "P3",
+  "state": "open",
+  "problem": "tmux 3.8 resolves a `%<pane id>` window target to the window holding that pane, so `kill-window -t %1` succeeds. tm exits 1 with `can't find window: %1`, while `display-message -t %1` accepts the same pane id. Where: `src/server.rs` `resolve_window_target`.",
+  "recommendation": "Resolve a `%` window target through the pane's window, and add a differential probe for each window-targeting command.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

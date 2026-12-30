@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-17"
+  },
+  "title": "history_size and history_limit formats expand to nothing",
+  "priority": "P3",
+  "state": "open",
+  "problem": "`#{history_size}` and `#{history_limit}` are empty in tm; tmux 3.8 expands them to the lines of history and the option value. Where: `src/server.rs` pane format values.",
+  "recommendation": "Add the values with a `display-message -p` probe after output and after `clear-history`.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

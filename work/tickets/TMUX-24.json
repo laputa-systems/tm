@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-24"
+  },
+  "title": "window_layout and the default list-panes line differ from tmux",
+  "priority": "P3",
+  "state": "open",
+  "problem": "`#{window_layout}` expands to nothing; tmux 3.8 prints a JSON layout such as `{\"V\":2,\"L\":{\"t\":\"p\",\"w\":80,\"h\":24,\"x\":0,\"y\":0,\"a\":true,\"i\":0,\"I\":\"%4\"}}`, so the default `list-windows` line differs in its `[layout ...]` column. The default `list-panes` line is `%4: 0 *` in tm and `0: [80x24] [history 0/10000, 960 bytes] %4 (active)` in tmux. Where: `src/server.rs` `format_pane`, `list_panes`.",
+  "recommendation": "Add `window_layout` from the layout tree and port the default `list-panes` template, then drop the layout exception in `windows_list_windows_default_format_matches_except_the_layout`.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

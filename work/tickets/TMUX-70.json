@@ -1,0 +1,19 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-70"
+  },
+  "title": "Every build reports version 0.0.0",
+  "priority": "P4",
+  "state": "open",
+  "problem": "`tm -V` prints `tm 0.0.0` for every build; the only build identity is the `release-<sha>` tag, so an operator cannot tell which binary or protocol a daemon runs, and `make install` keeps no previous binary to roll back to. Where: `Cargo.toml:3`, `src/help.rs:241-243`, `.github/workflows/release.yml:152`, `Makefile:56-60`.",
+  "recommendation": "Embed the git SHA and protocol version in `-V` output.",
+  "scope": [
+    "Cargo.toml",
+    "src/help.rs",
+    ".github/workflows/release.yml",
+    "Makefile"
+  ]
+}

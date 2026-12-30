@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-15"
+  },
+  "title": "resize-pane differs with three or more panes along one axis",
+  "priority": "P3",
+  "state": "open",
+  "problem": "tm lays panes out as a binary tree and moves only the border of the nearest enclosing split. tmux keeps one list of siblings and passes the remaining change on to the next siblings, so `resize-pane -R`, `-L`, `-x` in a row of three panes ends with different widths. The same tree gives a removed middle pane's space to the previous sibling where tmux gives it to the next (`kill-pane`, `break-pane`, `join-pane -s` in a window of three panes). `tests/tmux_histories.rs` `Exclusion::PaneRemovalFromWindowWithThreeOrMorePanes` stops generating them. Where: `src/model.rs` `Layout::resize`.",
+  "recommendation": "Resize over the flattened sibling run of the same axis, with a differential probe for rows of three and four panes.",
+  "scope": [
+    "src/model.rs"
+  ]
+}

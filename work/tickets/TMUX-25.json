@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-25"
+  },
+  "title": "window_flags lacks the activity, silence, and marked flags",
+  "priority": "P4",
+  "state": "open",
+  "problem": "tm reports `*`, `-`, `!`, and `Z` for `#{window_flags}` and `#{window_raw_flags}`; tmux 3.8 also reports `#` (activity), `~` (silence), and `M` (marked pane), and escapes `#` in `window_flags`. Where: `src/server.rs` `window_printable_flags`.",
+  "recommendation": "Add the flags when tm tracks activity, silence, and the marked window, with a differential probe per flag.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

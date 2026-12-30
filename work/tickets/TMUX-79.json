@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-79"
+  },
+  "title": "Dependency and binary size audits remain unperformed",
+  "priority": "P4",
+  "state": "open",
+  "problem": "Dependency usage and binary size were not assessed with cargo-machete, cargo-udeps or debloat because those tools were unavailable; compiler warnings alone do not establish a package-wide result.",
+  "recommendation": "Run suitable dependency and size analysis on a supported host and investigate actionable findings.",
+  "scope": [
+    "Cargo.toml",
+    "Cargo.lock"
+  ]
+}

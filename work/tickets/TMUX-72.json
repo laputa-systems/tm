@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-72"
+  },
+  "title": "Linux CI failure in commands_from_a_killed_pane_fall_back_like_the_reference is unexplained (was DSLP-7)",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The base push CI run 43983198066 failed on Ubuntu in this test (tm's in-pane output did not finish within six seconds); macOS passed and the log does not give the cause. It did not reproduce on macOS arm64 at base 6cf0b94 during full test runs. No runtime defect is established. Where: tests/tmux_targeting.rs:142; .github/workflows/ci.yml (ubuntu-26.04-arm).",
+  "recommendation": "On a Linux arm64 host, run cargo test --test tmux_targeting commands_from_a_killed_pane_fall_back_like_the_reference 50 times, capture the pane and daemon log on failure, and decide between a fixture wait and a runtime defect. Accept: root cause named, and a test or fix lands.",
+  "scope": [
+    "tests/tmux_targeting.rs",
+    ".github/workflows/ci.yml"
+  ]
+}

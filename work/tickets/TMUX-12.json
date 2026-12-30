@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-12"
+  },
+  "title": "Default pane_title is empty instead of the hostname",
+  "priority": "P3",
+  "state": "open",
+  "problem": "tmux 3.8 sets a new pane's title to the host name; tm leaves `#{pane_title}` empty until the program sets one. Where: `src/server.rs` pane title initialisation.",
+  "recommendation": "Initialise the title from `gethostname` and add a `display-message -p '#{pane_title}'` probe against the reference.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

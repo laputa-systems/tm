@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-60"
+  },
+  "title": "server.rs holds 20k lines in one module and one impl",
+  "priority": "P3",
+  "state": "open",
+  "problem": "54% of the 36,836 source lines are still in one file (19,966 in `server.rs`), so every change, review and conflict lands there, and helpers such as `copy_source_parser` are reused across unrelated paths without an owner (TMUX-58 and TMUX-59 grew that way). TS1 moved the attach draw and encoder to `src/server/render.rs` and TS6 added `src/server/observe.rs`; remaining clusters in `server.rs` are attached input and mouse (about 2736-3940), choose modes (about 4056-6240), prompt execution (about 4909-5240), buffers, options and environment (about 6505-7264), window and layout commands (new_window at 2181; about 7573-9350), rendering helpers (about 10407-11390), the PTY reader (about 12069-12225) and the format engine (from 12270). Where: `src/server.rs:1902` and `:15139` (`impl ServerState`), `src/server.rs:11434` (`execute_request_inner`), `src/server.rs:15240-19966` (inline `mod tests`), `src/server/render.rs` (extracted draw/encoder).",
+  "recommendation": "Move `mod tests` to `server/tests.rs` and the format engine to `server/format.rs`; rendering already lives in `server/render.rs`; child modules keep access to private `ServerState` fields, so the state needs no redesign.",
+  "scope": [
+    "src/server.rs",
+    "src/server/render.rs"
+  ]
+}

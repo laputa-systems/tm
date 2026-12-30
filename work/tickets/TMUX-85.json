@@ -1,0 +1,21 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-85"
+  },
+  "title": "Terminal version output omits the maintainer footer",
+  "priority": "P3",
+  "state": "open",
+  "problem": "`tm --version` prints its version without the maintainer footer that the owned-tool contract asks for on a terminal. Where: `src/lib.rs`; `src/help.rs`; `tests/help.rs`; https://github.com/joshuarli/usr/blob/728d4a2b/dotfiles/base/.agents/standards/design-cli.md#owned-tools.",
+  "recommendation": "On a terminal, end the version output with the maintainer footer once. Keep the redirected output as it is, because scripts read it. Test both on a PTY and redirected.",
+  "done_when": [
+    "A PTY test and a redirected test cover the version output, and the next release prints it."
+  ],
+  "scope": [
+    "src/lib.rs",
+    "src/help.rs",
+    "tests/help.rs"
+  ]
+}

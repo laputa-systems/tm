@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-30"
+  },
+  "title": "A window moved to a session of another size is resized to it",
+  "priority": "P3",
+  "state": "open",
+  "problem": "tm sizes every window to its session, so `move-window`, `swap-window` and `break-pane` between detached sessions of different sizes resize the moved window. tmux keeps the window's size until a client attaches. Where: `src/server.rs` `relink_window`, `break_pane`, `reflow_session`.",
+  "recommendation": "Give a window its own size and resize it only for attached clients, with a differential history of cross-session moves between sessions of different sizes. `tests/tmux_histories.rs` `Exclusion::SessionSizeVariation` stops generating them.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

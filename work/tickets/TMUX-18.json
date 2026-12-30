@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-18"
+  },
+  "title": "display-panes is a client overlay in tm and a pane mode in tmux",
+  "priority": "P3",
+  "state": "open",
+  "problem": "tmux 3.8 puts the target pane in panes mode even with no client attached, and the mode zooms the pane. tm needs an attached client and draws a client overlay. The unused `DisplayPanes` fields have been dropped; `-d`, `-k`, `-N`, `-s`, `-Z` and the template argument remain tm-only. Where: `src/server.rs` `enter_panes_mode`, `client_for_mode_target`.",
+  "recommendation": "Rebuild the mode on the pane, then compare it with a raw-PTY attach.",
+  "scope": [
+    "src/server.rs"
+  ]
+}
