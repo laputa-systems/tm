@@ -1,0 +1,19 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-61"
+  },
+  "title": "Option defaults and precedence live at each reader",
+  "priority": "P3",
+  "state": "open",
+  "problem": "Options are `HashMap<String, String>`; `OptionSpec` has no default, so defaults for options outside `COMPILED_OPTIONS` are `unwrap_or` literals at read sites (the scrollbar style default appears twice, at `server.rs:10632` and `:10695`), and parsing repeats at each read. Precedence differs: the copy-mode scrollbar hit test reads window then global options (`server.rs:3974-3983`), while rendering reads pane, window, global through `effective_pane_option` (`server.rs:10496`), so a `set -p pane-scrollbars-style` draws a bar the mouse does not hit. The client derives terminal setup from compiled `terminal-features` in three places (`client.rs:384`, `:508`, `:529`) while the daemon renders with the live option (whether the sequences diverge in practice is unproven). Where: `src/options.rs:24-28`, `src/config.rs:4`, `src/server.rs:3974-3983`, `src/server.rs:6783`, `src/server.rs:10496`, `src/server.rs:10631-10632`, `src/server.rs:10694-10695`, `src/client.rs:384-390`, `src/client.rs:507-514`, `src/client.rs:528-535`.",
+  "recommendation": "Give `OptionSpec` a default, resolve through one effective-option function with typed accessors, and have the client take terminal features from the daemon on attach.",
+  "scope": [
+    "src/options.rs",
+    "src/config.rs",
+    "src/server.rs",
+    "src/client.rs"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-64"
+  },
+  "title": "Pane spawn allocates after fork and leaks on partial failure",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The multithreaded daemon's child still allocates (`CString::new` for `TERM`, and on macOS a `Vec` of environment names) and calls `clearenv`/`setenv` after `fork`, which is not async-signal-safe (a musl deadlock is unproven). `chdir` and `exec` failures exit 127 silently. If `try_clone` or the writer-thread spawn fails after `fork`, the child is not killed or reaped and its slave descriptor leaks, and a concurrent `Command::spawn` can still inherit a pane master between `openpty` and `set_cloexec`. Where: `src/pty.rs:73-175`, `src/pty.rs:323-394`.",
+  "recommendation": "Build `TERM` and all environment strings before `fork`, remove allocations from `child_setup`, close the `openpty`/`set_cloexec` race, report `chdir`/`exec` failures through a CLOEXEC pipe, and unwind partial setup with a guard.",
+  "scope": [
+    "src/pty.rs"
+  ]
+}

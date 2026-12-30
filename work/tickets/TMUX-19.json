@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-19"
+  },
+  "title": "pipe-pane -I and strftime expansion are missing",
+  "priority": "P4",
+  "state": "open",
+  "problem": "`-I` (command output into the pane) is rejected, and the command is expanded with `#{}` formats but not with strftime escapes as tmux's `format_expand_time` does. Where: `src/command.rs` `parse_pipe_pane`, `src/server.rs` `pipe_pane`.",
+  "recommendation": "Read the helper's stdout into the pane and expand time escapes, with differential probes.",
+  "scope": [
+    "src/command.rs",
+    "src/server.rs"
+  ]
+}

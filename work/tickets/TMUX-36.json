@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-36"
+  },
+  "title": "Last window is a single slot, not tmux's stack",
+  "priority": "P4",
+  "state": "open",
+  "problem": "When the current window of a session with two or more windows is removed (for example a window created, selected, and then exited), tmux returns to the window before it and keeps the older window as the last window; tm clears the last window. Where: `src/model.rs` `last_window`.",
+  "recommendation": "Replace the slot with a recency list, like TMUX-14, and drop the `WindowRemovalFromHistoryStack` exclusion.",
+  "scope": [
+    "src/model.rs"
+  ]
+}

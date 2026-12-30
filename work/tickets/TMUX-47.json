@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-47"
+  },
+  "title": "Short format aliases are not expanded in window names",
+  "priority": "P3",
+  "state": "open",
+  "problem": "`rename-window '#S-#I'` names the window `#S-#I` in tm and `S-1` in tmux 3.8, and `new-window -n '#S-x'` likewise. The command prompt (`prefix r`) takes the same path. The long forms (`#{session_name}`) expand in both. Where: `src/server.rs` `rename_window`, `new_window`.",
+  "recommendation": "Expand the single-letter aliases (`#S`, `#I`, `#W`, `#P`, `#F`, `#H`, `#h`, `#D`, `#T`) in the shared format expander and cover `rename-window`, `rename-session`, `new-window -n` and `new-session -s` with differential probes.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

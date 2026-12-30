@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-67"
+  },
+  "title": "Recheck terminal test helpers against the pinned ptytest",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The lock already uses vt100 0.18.1, laputa-ptytest 0.5.0 and rustybench 0.6.0. The pinned ptytest accepts intermediate-byte escapes with protocol validation disabled and tolerates disappearing Linux procfs entries, but the older reap retry remains. The differential runner also answers DA1 and observes termios and raw effects; acceptance of `ESC ( B` alone does not replace those duties. Where: `Cargo.lock`, `tests/support/{pty_reap,raw_pty,parity}.rs`.",
+  "recommendation": "Check the reap wrapper's removal on Linux; keep the raw differential runner until its DA1, termios and raw-effect observations have equivalents. Change grid exceptions only when a differential test against pinned tmux 3.8 proves the old observation changed.",
+  "scope": [
+    "Cargo.lock"
+  ]
+}

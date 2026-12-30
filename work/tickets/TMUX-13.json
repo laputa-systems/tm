@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-13"
+  },
+  "title": "pane_current_command reports the start command",
+  "priority": "P3",
+  "state": "open",
+  "problem": "tm reports the pane's start command; tmux 3.8 reports the pane's foreground process name, so it changes when the shell runs a program. Where: `src/server.rs` pane format values.",
+  "recommendation": "Read the foreground process group of the pane's PTY (`tcgetpgrp`) and its `/proc/<pid>/comm`; probe with a shell that execs `sleep`.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

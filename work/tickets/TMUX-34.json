@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-34"
+  },
+  "title": "Windows that no client displays are resized",
+  "priority": "P3",
+  "state": "open",
+  "problem": "tm resizes every window of a session to its client; tmux 3.8 resizes only the displayed window of an attached session and leaves other windows at their size until they are selected. Where: `src/server.rs` `resize_session`.",
+  "recommendation": "Resize the active window on attach and resize, and the newly selected window on selection, then drop the `UnattachedWindowSize` exclusion in `tests/tmux_histories.rs`.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

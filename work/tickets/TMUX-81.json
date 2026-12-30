@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-81"
+  },
+  "title": "Preserve pipe-pane output within a bounded backlog",
+  "priority": "P3",
+  "state": "open",
+  "problem": "A stalled helper causes tm to close the saturated pipe while tmux 3.8 keeps buffering. The staged 3 MB producer reached its tail on both; tmux delivered the full backlog when released, while the bounded close policy discarded it. Where: `src/server.rs` `PanePipe`, `PipeHelper`, `pipe_pane`, and `spawn_reader`.",
+  "recommendation": "Preserve ordered, lossless delivery within explicit per-pipe and daemon-wide byte limits, without blocking ingest. Close only the affected pipe on overflow. Release the charge and wake the writer on close without signalling the helper. Reap helpers without holding up the daemon. Verify every lifecycle row below against the pinned reference, including a dead pane respawned while output is pending and a killed pane in a grouped session; never signal a process group after reaping its owner.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-11"
+  },
+  "title": "Session format variables are missing or wrong",
+  "priority": "P3",
+  "state": "open",
+  "problem": "`#{session_group}`, `#{session_created}`, `#{t:session_created}`, and `#{session_width}` expand to nothing in tm, and `#{session_group_size}` is `1` for ungrouped sessions; tmux 3.8 expands them. Where: `src/server.rs` session format values.",
+  "recommendation": "Add the values with a `compare_commands` probe of `display-message -p` for each.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

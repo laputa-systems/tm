@@ -1,0 +1,18 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-62"
+  },
+  "title": "A daemon crash leaves no trace, and the log truncates before the flock",
+  "priority": "P3",
+  "state": "open",
+  "problem": "Panics abort and daemon stderr goes to /dev/null with no panic hook, so a crash loses every session and its message. The log is truncated at each start before the flock (`DaemonLog::create` at `server.rs:214` in `run_daemon` before `run_daemon_inner` takes the lock at `:283`), so a racing second start truncates a live daemon's log. Non-UTF-8 argv aborts the client (SIGABRT, rc 134 from `std::env::args()` at `main.rs:4`). Where: `src/main.rs:4`, `src/lib.rs:30-31`, `src/server.rs:207-250`, `src/server.rs:268-283`.",
+  "recommendation": "Install a panic hook that writes to the daemon log, open the log after the flock and in append mode, and read argv with args_os.",
+  "scope": [
+    "src/main.rs",
+    "src/lib.rs",
+    "src/server.rs"
+  ]
+}

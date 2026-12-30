@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-14"
+  },
+  "title": "Last pane is a single slot, not tmux's history",
+  "priority": "P4",
+  "state": "open",
+  "problem": "After cross-window pane moves, tm keeps one previous pane per window; tmux 3.8 keeps a stack, so `select-pane -l` can pick a different pane after a moved or killed pane. Where: `src/model.rs:939` (`Window.last_pane`), `src/server.rs` pane selection.",
+  "recommendation": "Replace the slot with a per-window recency list and add a differential history in H2.",
+  "scope": [
+    "src/model.rs",
+    "src/server.rs"
+  ]
+}

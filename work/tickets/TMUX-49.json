@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-49"
+  },
+  "title": "Copy-mode search prompt and formats differ",
+  "priority": "P3",
+  "state": "open",
+  "problem": "After `C-s` and `o` in copy mode tmux 3.8 draws `(search down) o` on the pane's last row and `[0/0] (3 results)` at the top right; tm draws `(search) o` on the status row and `[0/0]`. `#{search_present}` is unset in tm, `#{copy_cursor_word}` is empty where tmux gives the word, and `#{selection_present}` is 1 in tm for a zero-width selection where tmux gives 0. Where: `src/copy_mode.rs` prompt, `src/server.rs` pane formats.",
+  "recommendation": "Move the prompt to the pane, count the matches, and add the formats, each with a raw-PTY differential test.",
+  "scope": [
+    "src/copy_mode.rs",
+    "src/server.rs"
+  ]
+}

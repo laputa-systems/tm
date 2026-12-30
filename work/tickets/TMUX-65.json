@@ -1,0 +1,18 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-65"
+  },
+  "title": "Protocol requests admit combinations the commands forbid",
+  "priority": "P3",
+  "state": "open",
+  "problem": "`OptionFlags` is four independent bools, so exclusive scopes combine and `table_for_name` picks one silently (whether tmux rejects the combinations is unproven). `ResizePane` carries six optional strings that are parsed and rejected only during execution, so a later invalid value leaves an earlier resize applied, and zoom silently discards the other fields. `Size` is now bounded in private constructors, so the zero-size concern is resolved. Where: `src/protocol.rs:340-346`, `src/command.rs:1125-1132`, `src/protocol.rs:211-220`, `src/server.rs:8462-8531`, `src/server.rs:11253-11261`.",
+  "recommendation": "Use an `OptionScope` enum plus a `global` flag, and parse resize amounts in `src/command.rs` into an enum (`Zoom` or `Resize`).",
+  "scope": [
+    "src/protocol.rs",
+    "src/command.rs",
+    "src/server.rs"
+  ]
+}

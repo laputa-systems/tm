@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-27"
+  },
+  "title": "Attached base screen differs from tmux after the client resizes the window",
+  "priority": "P3",
+  "state": "open",
+  "problem": "A session created at 40x8 and attached by a 60x10 client shows 7 of the last output rows in tm and 8 in tmux, and `set-option -g status-left MARK` renders `MARK 1:sh` in tm and `MARK1:sh` in tmux (tm pads the left status). Where: `src/server.rs` client attach resize and status rendering.",
+  "recommendation": "The left-status padding is fixed (H2). Fix the resize row loss: when a window with output history grows, tmux pulls more rows from history. `ResizeOfScrolledWindow` in `tests/tmux_histories.rs` stops generating the shape.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-20"
+  },
+  "title": "The format comparison operators compare numbers, tmux compares strings",
+  "priority": "P3",
+  "state": "open",
+  "problem": "`#{<:a,b}`, `#{>:a,b}`, `#{<=:a,b}`, and `#{>=:a,b}` compare numerically when both sides parse as numbers; tmux 3.8 uses `strcmp`, so `#{>:5,10}` is true there. `list-buffers -f '#{>:#{buffer_size},10}'` lists a 5-byte buffer in tmux and not in tm. Where: `src/server.rs` `compare_format_values`.",
+  "recommendation": "Compare as strings and check `#{==:}`, `#{!=:}`, and the four orderings with a differential `display-message -p` probe.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

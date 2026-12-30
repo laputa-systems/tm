@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-75"
+  },
+  "title": "Oversized control sequence recovery test flakes in CI (was DSLP-26)",
+  "priority": "P3",
+  "state": "open",
+  "problem": "CI has intermittently failed oversized_control_sequences_recover_at_the_next_boundary; the cause is not established. The test waits for a pane to emit and process over one megabyte before a deadline, so a timeout alone does not distinguish fixture timing from parser failure. Where: tests/terminal_bounds.rs:92.",
+  "recommendation": "Reproduce on the affected CI platform with pane output and daemon diagnostics on failure; identify the cause and fix the fixture or runtime with a regression test.",
+  "scope": [
+    "tests/terminal_bounds.rs"
+  ]
+}

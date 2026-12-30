@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-77"
+  },
+  "title": "Malformed protocol message rejection lacks direct coverage",
+  "priority": "P3",
+  "state": "open",
+  "problem": "Client and server message decoders reject unknown tags, invalid booleans, invalid UTF-8 and truncated fields. Direct assertions exist for trailing frame data (`protocol.rs:2467`), unknown request tags (`protocol.rs:2567`), frame-size limits (`protocol.rs:2451`) and observation malformed frames (`protocol/observation.rs:219`), but not for unknown client/server message tags, invalid booleans, invalid UTF-8 or truncated request/client/server fields. Where: `src/protocol.rs` decoder and protocol tests.",
+  "recommendation": "Add focused malformed-frame tests for client and server tags, invalid booleans, invalid UTF-8 and representative truncated fields; verify that each rejection is observable.",
+  "scope": [
+    "src/protocol.rs"
+  ]
+}

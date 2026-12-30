@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-23"
+  },
+  "title": "The t/f/ time modifier differs from tmux",
+  "priority": "P4",
+  "state": "open",
+  "problem": "With `@ts` set to `1000000000`, `display-message -p '#{t/f/%%Y:@ts}'` prints `2001` in tm and the current year in tmux 3.8, and `#{t/f/%%Y:#{@ts}}` prints `2001` in tm and `1000000000` in tmux. `tests/tmux_core_compat.rs` now asserts the current year for the single-percent `#{t/f/%Y:@ts}`, which matches tmux because `display-message` runs `strftime` over the whole message first; the two forms above still have no reference comparison. Where: `src/server.rs` `format_time_modifier` (`:13490`).",
+  "recommendation": "Probe the forms above against pinned tmux 3.8 and port `format_modifiers` time handling; keep the exact assertion for the single-percent form.",
+  "scope": [
+    "src/server.rs"
+  ]
+}

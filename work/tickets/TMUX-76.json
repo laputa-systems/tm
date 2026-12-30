@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/tm",
+    "id": "TMUX-76"
+  },
+  "title": "External stop signal parity test flakes in CI (was DSLP-27)",
+  "priority": "P3",
+  "state": "open",
+  "problem": "CI has intermittently failed external_stop_signal_suspends_tm_and_is_ignored_by_tmux; the cause and failing observation are not established. Signal delivery and screen transitions are asynchronous. Where: tests/tmux_lifecycle_rows.rs:63.",
+  "recommendation": "Reproduce on the affected CI platform with signal and terminal-state diagnostics; identify the cause and fix the fixture or runtime with a regression test.",
+  "scope": [
+    "tests/tmux_lifecycle_rows.rs"
+  ]
+}
